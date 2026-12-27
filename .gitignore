@@ -8,3 +8,9 @@ __pycache__/
 
 .ruff_cache/
 /dist/
+.terraform/
+*.tfstate*
+*.tfvars
+*.tfvars.json
+*.tfplan
+deploy/host/r2.env

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 mod auth;
+mod directory;
 mod metrics;
 mod negotiation;
 mod notify;
@@ -29,7 +30,7 @@ struct App {
     rsa: Option<openssl::rsa::Rsa<openssl::pkey::Private>>,
     files: Option<Box<dyn object_store::ObjectStore>>,
     secret: [u8; 32],
-    idp: Option<auth::Provider>,
+    idp: auth::Backend,
     slots: tokio::sync::Semaphore,
     transfers: tokio::sync::Semaphore,
     waiting: tokio::sync::Semaphore,
@@ -163,9 +164,15 @@ async fn main() -> Result<()> {
         .parse()?;
     let idp = if env::var("TG_LOCAL_ONLY").as_deref() == Ok("1") {
         ensure!(addr.ip().is_loopback(), "local mode requires loopback");
-        None
+        auth::Backend::Local
     } else {
-        Some(auth::Provider::load()?)
+        match env::var("TG_AUTH").as_deref() {
+            Ok("ldap") => auth::Backend::Ldap(directory::Directory::load()?),
+            Ok("oidc") | Err(env::VarError::NotPresent) => {
+                auth::Backend::Oidc(Box::new(auth::Provider::load()?))
+            }
+            _ => anyhow::bail!("TG_AUTH must be ldap or oidc"),
+        }
     };
     let cleanup = db.clone();
     tokio::spawn(async move {
@@ -199,6 +206,10 @@ async fn main() -> Result<()> {
         .route("/live", get(|| async { StatusCode::OK }))
         .route("/ready", get(ready))
         .route("/v1/session", post(auth::login))
+        .route(
+            "/v1/session/ldap",
+            post(directory::login).layer(DefaultBodyLimit::max(4096)),
+        )
         .route("/api", post(wire::handle))
         .route("/metrics", get(metrics::metrics))
         .route("/v1/config", get(workspace::discovery))

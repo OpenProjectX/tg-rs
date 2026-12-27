@@ -93,7 +93,7 @@ pub async fn handle(
     loop {
         let permit = app.slots.try_acquire().map_err(|_| Error::Busy)?;
         let mut tx = app.db.begin().await?;
-        let issuer = app.idp.as_ref().map_or("local", |p| p.issuer.as_str());
+        let issuer = app.idp.issuer();
         let d: Device = sqlx::query_as(
         "SELECT d.nonce,d.wrapped_key,d.owner_id,d.session_id,d.salt,d.api_layer,
           d.last_request,d.last_response,d.last_seq,d.response_count

@@ -6,6 +6,27 @@ use sha1::{Digest, Sha1};
 use sqlx::PgPool;
 use std::{env, time::Duration};
 
+pub enum Backend {
+    Local,
+    Oidc(Box<Provider>),
+    Ldap(crate::directory::Directory),
+}
+impl Backend {
+    pub fn issuer(&self) -> &str {
+        match self {
+            Self::Local => "local",
+            Self::Oidc(p) => &p.issuer,
+            Self::Ldap(p) => &p.issuer,
+        }
+    }
+}
+pub fn layer(headers: &HeaderMap) -> Result<i32, Error> {
+    match headers.get("x-tg-layer").map(|h| h.as_bytes()) {
+        Some(b"233") => Ok(233),
+        Some(b"229") | None => Ok(229),
+        _ => Err(Error::Bad),
+    }
+}
 pub struct Provider {
     client: reqwest::Client,
     endpoint: reqwest::Url,
@@ -78,18 +99,16 @@ pub async fn login(State(app): State<Shared>, headers: HeaderMap) -> Result<Json
         tracing::warn!("identity provider request failed");
         Error::Busy
     })?;
-    let p = app.idp.as_ref().ok_or(Error::Denied)?;
+    let Backend::Oidc(p) = &app.idp else {
+        return Err(Error::Denied);
+    };
     let token = headers
         .get("authorization")
         .and_then(|h| h.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .filter(|s| !s.is_empty() && s.len() <= 8192)
         .ok_or(Error::Denied)?;
-    let layer = match headers.get("x-tg-layer").map(|h| h.as_bytes()) {
-        Some(b"233") => 233,
-        Some(b"229") | None => 229,
-        _ => return Err(Error::Bad),
-    };
+    let layer = layer(&headers)?;
     let res = p
         .client
         .post(p.endpoint.clone())

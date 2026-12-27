@@ -35,11 +35,17 @@ pub fn storage() -> anyhow::Result<Option<Box<dyn ObjectStore>>> {
     )))
 }
 pub async fn discovery(State(app): State<Shared>) -> Result<Json<Value>> {
-    let idp = app.idp.as_ref().ok_or(Error::Denied)?;
-    let client = env::var("TG_PUBLIC_CLIENT_ID").map_err(|_| Error::Busy)?;
-    Ok(Json(
-        json!({"issuer":idp.issuer,"client_id":client,"files":app.files.is_some()}),
-    ))
+    let files = app.files.is_some();
+    match &app.idp {
+        crate::auth::Backend::Local => Err(Error::Denied),
+        crate::auth::Backend::Ldap(_) => Ok(Json(json!({"auth":"ldap","files":files}))),
+        crate::auth::Backend::Oidc(p) => {
+            let client = env::var("TG_PUBLIC_CLIENT_ID").map_err(|_| Error::Busy)?;
+            Ok(Json(
+                json!({"auth":"oidc","issuer":p.issuer,"client_id":client,"files":files}),
+            ))
+        }
+    }
 }
 pub async fn authenticate(app: &Shared, h: &HeaderMap) -> Result<(i64, i64)> {
     let token = h
@@ -48,7 +54,7 @@ pub async fn authenticate(app: &Shared, h: &HeaderMap) -> Result<(i64, i64)> {
         .and_then(|v| v.strip_prefix("Bearer "))
         .filter(|s| s.len() == 64)
         .ok_or(Error::Denied)?;
-    let issuer = app.idp.as_ref().map_or("local", |p| p.issuer.as_str());
+    let issuer = app.idp.issuer();
     sqlx::query_as("SELECT a.id,d.key_id FROM accounts a JOIN devices d ON a.id=d.owner_id
         WHERE token_hash=$1 AND a.issuer=$2 AND enabled AND a.generation=d.generation AND expires_at>clock_timestamp()")
         .bind(Sha256::digest(token.as_bytes()).as_slice()).bind(issuer).fetch_optional(&app.db).await?.ok_or(Error::Denied)

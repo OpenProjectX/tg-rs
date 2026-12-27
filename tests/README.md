@@ -16,12 +16,15 @@ cmake -S ../td -B ../td/build -DCMAKE_BUILD_TYPE=Release
 cmake --build ../td/build --target tdmtproto -j 4
 tests/tck/build.sh
 python tests/tck.py
+docker build -f tests/openldap.Dockerfile -t tg-rs-openldap:test .
+python tests/directory.py
 tests/run.sh
 python tests/recovery.py
 python tests/restore.py
 TG_SENDERS=12 TG_SECONDS=65 python tests/load.py
 ```
 
+- tests/directory.py uses a local Unix socket from an OpenLDAP Testcontainer with the deployed schema and ACLs. It checks credential validation, empty passwords, username reuse, cross-replica sessions, MTProto access, logout and directory outages.
 - The compatibility kit starts two processes, PostgreSQL 17, Keycloak over TLS and MinIO. It uses TDLib Transport and Grammers crypto for encrypted state, contact search, send, duplicate retry and history RPCs, validates replay rejection and uses Telethon for additional TL methods. It covers the workspace API, room permissions, attachment authorization and revocation. Both native helpers start with a provisioned device key. Full TDLib or Grammers client login is outside this suite.
 - The Rust tests include an isolated key negotiation round trip and deterministic malformed frame coverage. Keep a separate gate for continuous fuzzing and independent protocol review.
 - tests/run.sh covers restricted grants, mocked IdP failures, restart, concurrent fan-in and offboarding. tests/recovery.py uses Testcontainers to kill its disposable synchronous primary, promote after confirmed exit, and verify in-process recovery. tests/failover.sh exercises manual promotion.

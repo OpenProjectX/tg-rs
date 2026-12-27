@@ -1,0 +1,27 @@
+#!/bin/bash
+# One-time setup on an Ubuntu 26.04 host without an existing slapd database.
+set -euo pipefail
+cd "$(dirname "$0")"
+test ! -e /etc/default/slapd
+test ! -e /var/lib/ldap/data.mdb
+export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
+# Prevent package startup with TCP listeners or an example directory.
+systemctl mask slapd.service
+echo 'slapd slapd/no_configuration boolean true' | debconf-set-selections
+apt-get install -y --no-install-recommends slapd ldap-utils
+install -d -m700 -o openldap -g openldap /var/lib/ldap
+install -d -m755 -o openldap -g openldap /run/slapd
+install -m640 -o root -g openldap slapd.conf /etc/ldap/slapd.conf
+sed -i 's|^SLAPD_CONF=.*|SLAPD_CONF=/etc/ldap/slapd.conf|;s|^SLAPD_SERVICES=.*|SLAPD_SERVICES="ldapi:///"|' /etc/default/slapd
+groupadd --system tg-directory
+install -d /etc/systemd/system/slapd.service.d
+cat >/etc/systemd/system/slapd.service.d/permissions.conf <<'UNIT'
+[Service]
+ExecStartPost=/usr/bin/chgrp tg-directory /run/slapd/ldapi
+ExecStartPost=/usr/bin/chmod 660 /run/slapd/ldapi
+UNIT
+slaptest -u -f /etc/ldap/slapd.conf
+systemctl unmask slapd.service
+systemctl daemon-reload
+systemctl enable --now slapd.service
+ldapadd -Q -Y EXTERNAL -H ldapi:/// -f directory.ldif

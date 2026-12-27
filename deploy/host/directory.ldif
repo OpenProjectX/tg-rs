@@ -1,0 +1,9 @@
+dn: dc=tg,dc=openprojectx,dc=org
+objectClass: organization
+objectClass: dcObject
+o: OpenProjectX
+dc: tg
+
+dn: ou=people,dc=tg,dc=openprojectx,dc=org
+objectClass: organizationalUnit
+ou: people

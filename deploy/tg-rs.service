@@ -1,11 +1,13 @@
 [Unit]
 Description=tg-rs messaging server
-After=network-online.target postgresql.service
-Wants=network-online.target
+After=network-online.target postgresql.service slapd.service
+Wants=network-online.target slapd.service
 
 [Service]
 Type=simple
 DynamicUser=yes
+SupplementaryGroups=tg-directory
+EnvironmentFile=-/etc/tg-rs/r2.env
 EnvironmentFile=/etc/tg-rs/server.env
 ExecStart=/opt/tg-rs/current/tg-rs serve
 Restart=on-failure

@@ -4,7 +4,7 @@ Rust server for an internal messaging pilot. The Android fork in `../Telegram-An
 
 **Status — for isolated evaluation.** This is a single-organization MVP with an independently tested wire path. It has no external security review or production load qualification. The server can read messages and PostgreSQL stores the text. There is no end-to-end encryption.
 
-The [OpenProjectX pilot](https://tg.openprojectx.org/v1/config) uses a [dedicated staff realm](deploy/host/README.md). The [Android fork](https://github.com/OpenProjectX/Telegram-Android/blob/master/OPENPROJECTX.md) builds a separately signed ARM64 package.
+The [OpenProjectX pilot](https://tg.openprojectx.org/v1/config) uses [direct OpenLDAP authentication](deploy/host/README.md) and [private Cloudflare R2 attachments](deploy/r2/README.md). The [Android fork](https://github.com/OpenProjectX/Telegram-Android/blob/master/OPENPROJECTX.md) builds a separately signed ARM64 package.
 
 ## Run the demo
 
@@ -44,7 +44,23 @@ Local issuance requires database credentials and the master key. Keep it on a de
 
 ## Enterprise identity
 
-Configure one trusted OIDC provider with the OAuth [device authorization grant](https://www.rfc-editor.org/rfc/rfc8628) and [token introspection](https://www.rfc-editor.org/rfc/rfc7662). Accounts are provisioned on first login. LDAP and directory import are deferred.
+### Direct OpenLDAP sign-in
+
+The deployed pilot uses the [LDAPI configuration](deploy/host/ldap.env). Set TG_AUTH=ldap, TG_LDAP_REALM to a stable directory identifier, TG_LDAP_BASE_DN to the people container and TG_LDAP_URL to an encoded local Unix socket or a verified ldaps:// endpoint. Use HTTPS at the application ingress. Keep TG_LOCAL_ONLY unset. All replicas must share the directory and the same realm value.
+
+For the pilot use **Custom server** in the updated Android fork, enter `https://tg.openprojectx.org` and sign in with the username and password issued by the administrator. The CLI prompts for the password interactively.
+
+```bash
+python3 client/chat.py --url https://tg.openprojectx.org --ldap USERNAME
+```
+
+The server accepts POST /v1/session/ldap with JSON username and password, binds directly as uid=USERNAME under the configured base, and reads the entryUUID and cn from that entry. It requires inetOrgPerson. Usernames are 1–64 ASCII characters, begin with an alphanumeric character and can contain letters, digits, dot, underscore, hyphen and @. Passwords must be nonempty and at most 1024 bytes. Accounts are keyed by realm and entryUUID. Credentials are used only for the bind. Devices last 15 minutes. The [host guide](deploy/host/README.md) explains provisioning and immediate revocation.
+
+### Optional OIDC mode
+
+Set TG_AUTH=oidc or leave TG_AUTH unset to use the original OIDC mode. Only the selected sign-in endpoint can issue devices.
+
+Configure one trusted OIDC provider with the OAuth [device authorization grant](https://www.rfc-editor.org/rfc/rfc8628) and [token introspection](https://www.rfc-editor.org/rfc/rfc7662). Accounts are provisioned on first login. Directory import is deferred.
 
 1. Register a public device client and a separate confidential introspection client. Grant only intended employees the `tg.chat` scope and configure the IM audience.
 2. Set the server variables below through your secret manager, leave `TG_LOCAL_ONLY` unset and terminate HTTPS at a trusted reverse proxy. The backend listener is plaintext. Restrict access to it.
@@ -68,7 +84,7 @@ A device lasts at most 15 minutes and never beyond token expiry. Sign in again t
 
 ## Wire contract
 
-The server supports a subset of layers 229 and 233. Enrollment accepts `Authorization: Bearer …` and `X-TG-Layer: 233` (default 229). Treat the entire JSON response as sensitive. It carries an opaque workspace api_token, an auth key in hex, signed 64-bit salt and session ID, account ID, layer and Unix expiry. Use lossless integer decoding. Session keys are derived from a random per-device nonce and an external root key. Root rotation breaks existing MTProto keys. Revoke device records as part of rotation to invalidate workspace tokens as well.
+The server supports a subset of layers 229 and 233. OIDC enrollment accepts `Authorization: Bearer …`. Both enrollment methods support `X-TG-Layer: 233` (default 229). Treat the entire JSON response as sensitive. It carries an opaque workspace api_token, an auth key in hex, signed 64-bit salt and session ID, account ID, layer and Unix expiry. Use lossless integer decoding. Session keys are derived from a random per-device nonce and an external root key. Root rotation breaks existing MTProto keys. Revoke device records as part of rotation to invalidate workspace tokens as well.
 
 Send a single [MTProto 2.0 encrypted message](https://core.telegram.org/mtproto/description) containing a boxed TL method to `POST /api` as `application/octet-stream`. Keep one in-flight RPC per device. Use strictly increasing client message IDs and odd content sequence numbers. Retry uncertain sends with a new envelope and the **same** random ID, recipient and body. The server rejects repeated envelopes and conflicting ID reuse. The CLI prints the random ID for diagnostics. Production clients must persist pending sends before transmitting.
 

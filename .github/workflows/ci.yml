@@ -15,7 +15,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: bash -n deploy/tg-rs-ci-install
+      - name: Check provisioning scripts
+        run: |
+          bash -n deploy/tg-rs-ci-install
+          bash -n deploy/host/install-openldap
+          bash -n deploy/host/bootstrap
       - uses: OpenProjectX/jenkins-pipelines@3a152f2fb9ca5c8d7930a90fd50b5e3980c16533
         with:
           plugins-file: .jenkins/plugins.txt
@@ -51,6 +55,10 @@ jobs:
           tests/run.sh
           python tests/recovery.py
           python tests/restore.py
+      - name: Direct OpenLDAP authentication
+        run: |
+          docker build -f tests/openldap.Dockerfile -t tg-rs-openldap:test .
+          python tests/directory.py
       - name: Build pinned TDLib and Grammers transport helpers
         run: |
           sudo apt-get update -qq
@@ -91,14 +99,12 @@ jobs:
           ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=20 \
             -o StrictHostKeyChecking=yes -o UserKnownHostsFile=deploy/known_hosts \
             -i "$key" root@77.216.255.229 install "$GITHUB_SHA" "$digest" < "$binary"
-      - name: Verify HTTPS and staff discovery
+      - name: Verify HTTPS, direct authentication and storage discovery
         run: |
           origin=https://tg.openprojectx.org
-          issuer="$origin/identity/realms/staff"
           curl --retry 2 -fsS --max-time 15 "$origin/v1/config" |
-            jq -e --arg issuer "$issuer" '.issuer == $issuer and .client_id == "mobile"'
-          curl --retry 2 -fsS --max-time 15 "$issuer/.well-known/openid-configuration" |
-            jq -e --arg issuer "$issuer" '.issuer == $issuer and (.device_authorization_endpoint | startswith($issuer + "/"))'
-          for path in /metrics /ready /identity/admin/ /identity/realms/master/; do
+            jq -e '.auth == "ldap" and .files == true and (has("issuer") | not)'
+          for path in /metrics /ready /identity/admin/ /identity/realms/master/ /identity/realms/staff/.well-known/openid-configuration /v1/session; do
             test "$(curl -sS -o /dev/null --max-time 15 -w '%{http_code}' "$origin$path")" = 404
           done
+          test "$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' "$origin/v1/dialogs")" = 401

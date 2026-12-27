@@ -2,7 +2,7 @@
 
 ## Android
 
-The Android changes live in the sibling Telegram-Android checkout under TMessagesProj/src/main. IntroActivity offers **Start Messaging** for Telegram and **Custom server** for tg-rs. The account menus also open EnterpriseActivity. Enter only an organization-approved HTTPS origin such as `https://chat.example.org`. Verify the issuer and device code in the browser before approval. Anyone operating the selected server controls provider discovery and receives the workspace access token. Official account credentials, DC keys and the Telegram message database stay separate.
+The Android changes live in the sibling Telegram-Android checkout under TMessagesProj/src/main. IntroActivity offers **Start Messaging** for Telegram and **Custom server** for tg-rs. The account menus also open EnterpriseActivity. Enter only an organization-approved HTTPS origin such as `https://chat.example.org`. Verify the selected HTTPS origin before entering a work password. LDAP sign-in sends credentials directly to that server, which binds to the configured directory. On OIDC deployments verify the issuer and device code before browser approval. Official account credentials, DC keys and the Telegram message database stay separate.
 
 Only the origin is saved. Leaving the workspace signs out through the server when reachable. Process loss or network failure may leave a session valid until expiry. The current UI polls recent history while the conversation is focused and displays the latest 100 messages. No background notifications, durable draft queue, automatic renewal or native Telegram chat synchronization are provided.
 
@@ -17,9 +17,11 @@ adb install -t TMessagesProj_App/build/intermediates/apk/afat/debug/app.apk
 
 ## Identity and API
 
-Use a Keycloak public client with OAuth device authorization enabled and a dedicated confidential introspection client. Map the tg.chat client scope to the API audience and include sub and preferred_username in introspection. Restrict the client and scope to approved staff. Use HTTPS on the issuer and all discovered endpoints. For this client they must share an authority. The [disposable test realm](../tests/containers.py) demonstrates the mapping. Its direct password grants, seeded users, temporary certificates and development settings are for tests only.
+For LDAP deployments post JSON username and password to /v1/session/ldap. The server uses a fresh LDAP connection and reads the employee identity after a successful bind. It does not accept provider tokens in this mode.
 
-All paths use HTTPS. Send JSON except where indicated. GET /v1/config is public and returns issuer, client_id and files. POST /v1/session takes the provider access token in the Authorization bearer header and an empty body. Use the resulting api_token as the bearer for subsequent calls. Keep tokens, enrollment responses and file contents out of logs. A 401 can mean an expired device or denied access. Use 64-bit signed integers for IDs.
+For optional OIDC deployments use a Keycloak public client with OAuth device authorization enabled and a dedicated confidential introspection client. Map the tg.chat client scope to the API audience and include sub and preferred_username in introspection. Restrict the client and scope to approved staff. Use HTTPS on the issuer and all discovered endpoints. For this client they must share an authority. The [disposable test realm](../tests/containers.py) demonstrates the mapping. Its direct password grants, seeded users, temporary certificates and development settings are for tests only.
+
+All paths use HTTPS. Send JSON except where indicated. GET /v1/config is public and returns auth and files. OIDC servers also advertise issuer and client_id. In OIDC mode POST /v1/session takes the provider access token in the Authorization bearer header and an empty body. Use the resulting api_token as the bearer for subsequent calls. Keep tokens, enrollment responses and file contents out of logs. A 401 can mean an expired device or denied access. Use 64-bit signed integers for IDs.
 
 | Method and path | Semantics |
 |---|---|

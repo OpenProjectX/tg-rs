@@ -2,6 +2,7 @@
 import argparse
 import collections
 import json
+import getpass
 import logging
 import os
 import secrets
@@ -111,12 +112,30 @@ class Client:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--url', default='http://127.0.0.1:8080')
-    parser.add_argument('--local', help='development only, issue a local device via tg-rs')
+    login = parser.add_mutually_exclusive_group()
+    login.add_argument('--ldap', metavar='USERNAME', help='direct LDAP sign-in at a trusted HTTPS server')
+    login.add_argument('--local', help='development only, issue a local device via tg-rs')
     args = parser.parse_args()
     url = args.url.rstrip('/')
     if args.local:
         device = json.loads(subprocess.check_output([os.getenv('TG_BIN', 'target/debug/tg-rs'),
                                                      'issue-local', args.local]))
+    elif args.ldap:
+        origin = urllib.parse.urlsplit(url)
+        if (origin.scheme != 'https' or not origin.hostname or origin.username is not None
+                or origin.path or origin.query or origin.fragment):
+            parser.error('--ldap requires a trusted HTTPS origin')
+        if json.loads(request(url+'/v1/config')).get('auth') != 'ldap':
+            parser.error('Server does not advertise LDAP sign-in')
+        password = getpass.getpass(f'Work password for {args.ldap} at {url}: ')
+        try:
+            device = json.loads(request(url+'/v1/session/ldap',
+                json.dumps(dict(username=args.ldap, password=password)).encode(),
+                {'Content-Type': 'application/json', 'X-TG-Layer': '233'}))
+        except urllib.error.HTTPError as exc:
+            parser.error(f'Sign-in failed (HTTP {exc.code})')
+        finally:
+            del password
     else:
         device = sign_in(url)
     c = Client(url, device)

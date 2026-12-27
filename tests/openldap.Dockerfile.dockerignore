@@ -1,0 +1,3 @@
+**
+!deploy/host/slapd.conf
+!deploy/host/directory.ldif

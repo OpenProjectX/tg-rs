@@ -1,87 +1,135 @@
 #!/usr/bin/python3 -I
-"""List or provision staff from the deployment host over loopback."""
+"""Manage the pilot OpenLDAP directory as host root over LDAPI."""
 
 import argparse
+import base64
 import getpass
-import json
+import os
+import re
+import subprocess
 import sys
-from pathlib import Path
-from urllib.error import HTTPError
-from urllib.parse import urlencode
-from urllib.request import Request, ProxyHandler, build_opener
+import uuid
 
-BASE = "http://127.0.0.1:18083/identity"
-HTTP = build_opener(ProxyHandler({}))
+BASE = "ou=people,dc=tg,dc=openprojectx,dc=org"
+BIND = ["-Q", "-Y", "EXTERNAL", "-H", "ldapi:///"]
+
+
+def attr(name, value):
+    return name + ":: " + base64.b64encode(value.encode()).decode() + "\n"
+
+
+def digest(password):
+    return (
+        subprocess.check_output(
+            [
+                "slappasswd",
+                "-h",
+                "{ARGON2}",
+                "-o",
+                "module-load=argon2",
+                "-T",
+                "/dev/stdin",
+            ],
+            input=password.encode(),
+        )
+        .decode()
+        .strip()
+    )
+
+
+def create(uid, mail, first, last, password):
+    record = f"dn: uid={uid},{BASE}\nobjectClass: inetOrgPerson\n"
+    for key, value in {
+        "uid": uid,
+        "cn": first + " " + last,
+        "sn": last,
+        "givenName": first,
+        "mail": mail,
+        "userPassword": digest(password),
+    }.items():
+        record += attr(key, value)
+    subprocess.run(["ldapadd", *BIND], input=record, text=True, check=True)
+
+
+def revoke(dn):
+    data = subprocess.check_output(
+        ["ldapsearch", *BIND, "-LLL", "-b", dn, "-s", "base", "entryUUID"], text=True
+    )
+    subject = str(
+        uuid.UUID(re.search("^entryUUID: (.+)$", data, re.MULTILINE).group(1))
+    )
+    sql = f"""WITH affected AS (
+      UPDATE accounts SET generation=generation+1
+      WHERE issuer='ldap:tg.openprojectx.org' AND subject='{subject}' RETURNING id)
+      DELETE FROM devices USING affected WHERE owner_id=affected.id"""
+    subprocess.run(
+        [
+            "runuser",
+            "-u",
+            "tg_owner",
+            "--",
+            "psql",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-d",
+            "tg",
+            "-c",
+            sql,
+        ],
+        check=True,
+    )
 
 
 def main():
+    if os.geteuid() != 0:
+        sys.exit("Run as root")
     cli = argparse.ArgumentParser(description=__doc__)
     sub = cli.add_subparsers(dest="action", required=True)
     sub.add_parser("list")
-    add = sub.add_parser("add")
-    for arg in ("username", "email", "first_name", "last_name"):
-        add.add_argument(arg)
+    for op in ("add", "passwd", "lock"):
+        cmd = sub.add_parser(op)
+        cmd.add_argument("username")
+        if op == "add":
+            for key in ["email", "first_name", "last_name"]:
+                cmd.add_argument(key)
     args = cli.parse_args()
-    env = dict(
-        line.split("=", 1)
-        for line in Path("/etc/tg-keycloak/runtime.env").read_text().splitlines()
-        if "=" in line
-    )
-    headers = {
-        "Host": "tg.openprojectx.org",
-        "X-Forwarded-Proto": "https",
-        "X-Forwarded-Host": "tg.openprojectx.org",
-        "X-Forwarded-Port": "443",
-    }
-    form = urlencode(
-        dict(
-            client_id="admin-cli",
-            grant_type="password",
-            username=env["KC_BOOTSTRAP_ADMIN_USERNAME"],
-            password=env["KC_BOOTSTRAP_ADMIN_PASSWORD"],
-        )
-    ).encode()
-    request = Request(
-        BASE + "/realms/master/protocol/openid-connect/token", form, headers
-    )
-    with HTTP.open(request, timeout=10) as response:
-        headers["Authorization"] = "Bearer " + json.load(response)["access_token"]
-    users = BASE + "/admin/realms/staff/users"
     if args.action == "list":
-        first = 0
-        while True:
-            request = Request(f"{users}?first={first}&max=100", headers=headers)
-            with HTTP.open(request, timeout=10) as response:
-                page = json.load(response)
-            for user in page:
-                print(
-                    json.dumps({k: user.get(k) for k in ("username", "enabled", "id")})
-                )
-            if not page:
-                return
-            first += len(page)
-    if not sys.stdin.isatty():
-        sys.exit("Use an interactive terminal")
-    password = getpass.getpass("Temporary password (at least 16 characters): ")
-    if len(password) < 16 or password != getpass.getpass("Repeat password: "):
-        sys.exit("Invalid or mismatched password")
-    body = dict(
-        username=args.username,
-        email=args.email,
-        firstName=args.first_name,
-        lastName=args.last_name,
-        enabled=True,
-        credentials=[dict(type="password", value=password, temporary=True)],
-    )
-    headers["Content-Type"] = "application/json"
-    with HTTP.open(
-        Request(users, json.dumps(body).encode(), headers), timeout=10
-    ) as response:
-        print("Staff account created" if response.status == 201 else response.status)
+        subprocess.run(
+            [
+                "ldapsearch",
+                *BIND,
+                "-LLL",
+                "-b",
+                BASE,
+                "(objectClass=inetOrgPerson)",
+                "uid",
+                "cn",
+                "entryUUID",
+            ],
+            check=True,
+        )
+        return
+    uid = args.username
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}", uid):
+        sys.exit("Invalid username")
+    dn = f"uid={uid},{BASE}"
+    if args.action != "lock":
+        if not sys.stdin.isatty():
+            sys.exit("Use an interactive terminal")
+        password = getpass.getpass("Password (at least 16 characters): ")
+        if not 16 <= len(password.encode()) <= 1024 or password != getpass.getpass(
+            "Repeat password: "
+        ):
+            sys.exit("Invalid or mismatched password")
+    if args.action == "add":
+        create(uid, args.email, args.first_name, args.last_name, password)
+        return
+    record = f"dn: {dn}\nchangetype: modify\nreplace: userPassword\n"
+    if args.action == "passwd":
+        record += attr("userPassword", digest(password))
+    subprocess.run(["ldapmodify", *BIND], input=record, text=True, check=True)
+    revoke(dn)
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except HTTPError as e:
-        sys.exit(f"Keycloak returned HTTP {e.code}")
+    main()
