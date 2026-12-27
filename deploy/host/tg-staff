@@ -1,0 +1,87 @@
+#!/usr/bin/python3 -I
+"""List or provision staff from the deployment host over loopback."""
+
+import argparse
+import getpass
+import json
+import sys
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import Request, ProxyHandler, build_opener
+
+BASE = "http://127.0.0.1:18083/identity"
+HTTP = build_opener(ProxyHandler({}))
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    sub = cli.add_subparsers(dest="action", required=True)
+    sub.add_parser("list")
+    add = sub.add_parser("add")
+    for arg in ("username", "email", "first_name", "last_name"):
+        add.add_argument(arg)
+    args = cli.parse_args()
+    env = dict(
+        line.split("=", 1)
+        for line in Path("/etc/tg-keycloak/runtime.env").read_text().splitlines()
+        if "=" in line
+    )
+    headers = {
+        "Host": "tg.openprojectx.org",
+        "X-Forwarded-Proto": "https",
+        "X-Forwarded-Host": "tg.openprojectx.org",
+        "X-Forwarded-Port": "443",
+    }
+    form = urlencode(
+        dict(
+            client_id="admin-cli",
+            grant_type="password",
+            username=env["KC_BOOTSTRAP_ADMIN_USERNAME"],
+            password=env["KC_BOOTSTRAP_ADMIN_PASSWORD"],
+        )
+    ).encode()
+    request = Request(
+        BASE + "/realms/master/protocol/openid-connect/token", form, headers
+    )
+    with HTTP.open(request, timeout=10) as response:
+        headers["Authorization"] = "Bearer " + json.load(response)["access_token"]
+    users = BASE + "/admin/realms/staff/users"
+    if args.action == "list":
+        first = 0
+        while True:
+            request = Request(f"{users}?first={first}&max=100", headers=headers)
+            with HTTP.open(request, timeout=10) as response:
+                page = json.load(response)
+            for user in page:
+                print(
+                    json.dumps({k: user.get(k) for k in ("username", "enabled", "id")})
+                )
+            if not page:
+                return
+            first += len(page)
+    if not sys.stdin.isatty():
+        sys.exit("Use an interactive terminal")
+    password = getpass.getpass("Temporary password (at least 16 characters): ")
+    if len(password) < 16 or password != getpass.getpass("Repeat password: "):
+        sys.exit("Invalid or mismatched password")
+    body = dict(
+        username=args.username,
+        email=args.email,
+        firstName=args.first_name,
+        lastName=args.last_name,
+        enabled=True,
+        credentials=[dict(type="password", value=password, temporary=True)],
+    )
+    headers["Content-Type"] = "application/json"
+    with HTTP.open(
+        Request(users, json.dumps(body).encode(), headers), timeout=10
+    ) as response:
+        print("Staff account created" if response.status == 201 else response.status)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except HTTPError as e:
+        sys.exit(f"Keycloak returned HTTP {e.code}")

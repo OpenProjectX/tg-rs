@@ -91,3 +91,14 @@ jobs:
           ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=20 \
             -o StrictHostKeyChecking=yes -o UserKnownHostsFile=deploy/known_hosts \
             -i "$key" root@77.216.255.229 install "$GITHUB_SHA" "$digest" < "$binary"
+      - name: Verify HTTPS and staff discovery
+        run: |
+          origin=https://tg.openprojectx.org
+          issuer="$origin/identity/realms/staff"
+          curl --retry 2 -fsS --max-time 15 "$origin/v1/config" |
+            jq -e --arg issuer "$issuer" '.issuer == $issuer and .client_id == "mobile"'
+          curl --retry 2 -fsS --max-time 15 "$issuer/.well-known/openid-configuration" |
+            jq -e --arg issuer "$issuer" '.issuer == $issuer and (.device_authorization_endpoint | startswith($issuer + "/"))'
+          for path in /metrics /ready /identity/admin/ /identity/realms/master/; do
+            test "$(curl -sS -o /dev/null --max-time 15 -w '%{http_code}' "$origin$path")" = 404
+          done

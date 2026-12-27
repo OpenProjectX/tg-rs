@@ -1,0 +1,75 @@
+#!/bin/bash
+# One-time provisioning on the dedicated Ubuntu host after installing prerequisites.
+set -euo pipefail
+cd /root/tg-rs-bootstrap
+test ! -e /etc/tg-rs/server.env
+test ! -e /etc/tg-keycloak/runtime.env
+echo "$1  tg-rs" | sha256sum -c -
+ssh-keygen -lf tg-rs-ci.pub
+install -d -m755 /opt/tg-rs/releases/bootstrap
+install -m755 tg-rs /opt/tg-rs/releases/bootstrap/
+ln -s releases/bootstrap /opt/tg-rs/current
+install -m755 tg-rs-ci-install /usr/local/sbin/
+install -m700 tg-staff /usr/local/sbin/
+install -m644 tg-rs.service tg-keycloak.service /etc/systemd/system/
+install -d -m700 /etc/tg-rs /etc/tg-keycloak
+useradd -r -M -U -s /usr/sbin/nologin tgkeycloak
+useradd -r -M -U -s /usr/sbin/nologin tg_owner
+umask 077
+runtime=$(openssl rand -hex 32)
+kc=$(openssl rand -hex 32)
+secret=$(openssl rand -hex 32)
+runuser -u postgres -- psql -v ON_ERROR_STOP=1 <<SQL
+CREATE ROLE tg_owner LOGIN;
+CREATE ROLE tg_runtime LOGIN PASSWORD '$runtime';
+CREATE ROLE tgkeycloak LOGIN PASSWORD '$kc';
+CREATE DATABASE tg OWNER tg_owner;
+CREATE DATABASE tgkeycloak OWNER tgkeycloak;
+REVOKE CONNECT ON DATABASE tg FROM PUBLIC;
+REVOKE CONNECT ON DATABASE tgkeycloak FROM PUBLIC;
+GRANT CONNECT ON DATABASE tg TO tg_runtime;
+SQL
+runuser -u tg_owner -- env DATABASE_URL='postgresql:///tg?host=/var/run/postgresql&user=tg_owner' /opt/tg-rs/current/tg-rs migrate
+runuser -u tg_owner -- psql -d tg -v ON_ERROR_STOP=1 <grants.sql
+issuer=https://tg.openprojectx.org/identity/realms/staff
+cat >/etc/tg-rs/server.env <<ENV
+TG_BIND=127.0.0.1:18082
+DATABASE_URL=postgres://tg_runtime:$runtime@127.0.0.1/tg
+TG_MASTER_KEY=$(openssl rand -hex 32)
+TG_ISSUER=$issuer
+TG_CLIENT_ID=chat
+TG_CLIENT_SECRET=$secret
+TG_PUBLIC_CLIENT_ID=mobile
+TG_AUDIENCE=chat
+TG_INTROSPECTION_URL=$issuer/protocol/openid-connect/token/introspect
+ENV
+cat >/etc/tg-keycloak/runtime.env <<ENV
+KC_DB_URL=jdbc:postgresql://127.0.0.1:5432/tgkeycloak
+KC_DB_USERNAME=tgkeycloak
+KC_DB_PASSWORD=$kc
+KC_HTTP_ENABLED=true
+KC_HTTP_HOST=127.0.0.1
+KC_HTTP_PORT=18083
+KC_HTTP_RELATIVE_PATH=/identity
+KC_HTTP_MANAGEMENT_HOST=127.0.0.1
+KC_HTTP_MANAGEMENT_PORT=18084
+KC_HOSTNAME=https://tg.openprojectx.org/identity
+KC_PROXY_HEADERS=xforwarded
+KC_PROXY_TRUSTED_ADDRESSES=127.0.0.1
+KC_CACHE=local
+KC_BOOTSTRAP_ADMIN_USERNAME=tg-bootstrap
+KC_BOOTSTRAP_ADMIN_PASSWORD=$(openssl rand -hex 32)
+TG_CLIENT_SECRET=$secret
+ENV
+JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 /opt/keycloak-26.8.4/bin/kc.sh build --db postgres --health-enabled=true --http-relative-path=/identity
+data=/opt/keycloak-26.8.4/data
+install -d -o tgkeycloak -g tgkeycloak -m700 "$data" "$data/import"
+install -o tgkeycloak -g tgkeycloak -m400 staff-realm.json "$data/import/"
+install -m644 nginx.conf /etc/nginx/sites-available/tg-rs
+ln -s ../sites-available/tg-rs /etc/nginx/sites-enabled/tg-rs
+nginx -t
+printf '%s\n' '#!/bin/sh' 'if [ "$RENEWED_LINEAGE" = /etc/letsencrypt/live/tg.openprojectx.org ]; then systemctl reload nginx; fi' >/etc/letsencrypt/renewal-hooks/deploy/tg-rs
+chmod 755 /etc/letsencrypt/renewal-hooks/deploy/tg-rs
+systemctl daemon-reload
+systemctl enable --now tg-keycloak tg-rs nginx
+printf '\nrestrict,command="/usr/local/sbin/tg-rs-ci-install" %s\n' "$(cat tg-rs-ci.pub)" >>/root/.ssh/authorized_keys

@@ -4,6 +4,8 @@ Rust server for an internal messaging pilot. The Android fork in `../Telegram-An
 
 **Status — for isolated evaluation.** This is a single-organization MVP with an independently tested wire path. It has no external security review or production load qualification. The server can read messages and PostgreSQL stores the text. There is no end-to-end encryption.
 
+The [OpenProjectX pilot](https://tg.openprojectx.org/v1/config) uses a [dedicated staff realm](deploy/host/README.md). The [Android fork](https://github.com/OpenProjectX/Telegram-Android/blob/master/OPENPROJECTX.md) builds a separately signed ARM64 package.
+
 ## Run the demo
 
 Use Linux, current stable Rust (tested with 1.97), Docker, Python 3.12 with venv, OpenSSL development headers, pkg-config and curl. Run from the repository root.
