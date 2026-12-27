@@ -124,34 +124,47 @@ pub async fn dialogs(
     if page.after < 0 {
         return Err(Error::Bad);
     }
-    let rows:Vec<(i64,String,String,bool,i32,i32,i32)>=sqlx::query_as(
+    #[derive(sqlx::FromRow, serde::Serialize)]
+    struct Dialog {
+        peer: i64,
+        title: String,
+        kind: String,
+        writable: bool,
+        last: i32,
+        read: i32,
+        unread: i32,
+        preview: Option<String>,
+        sent_at: Option<i32>,
+        sender: Option<i64>,
+    }
+    let mut entries: Vec<Dialog> = sqlx::query_as(
         "WITH peers AS (
            SELECT a.id peer,a.display_name title,'user' kind,true writable,
-               coalesce((SELECT max(pts) FROM inbox WHERE owner_id=$1 AND peer=a.id),0) latest
-           FROM accounts a WHERE a.id<>$1 AND a.enabled AND a.issuer=(SELECT issuer FROM accounts WHERE id=$1)
+               coalesce(d.pts,0) AS last,d.preview,d.sent_at,d.sender
+           FROM accounts a LEFT JOIN LATERAL (
+               SELECT i.pts,left(m.body,160) preview,m.sent_at,m.sender
+               FROM inbox i JOIN messages m USING(sender,random_id)
+               WHERE i.owner_id=$1 AND i.peer=a.id ORDER BY i.pts DESC LIMIT 1
+           ) d ON true
+           WHERE a.id<>$1 AND a.enabled AND a.issuer=(SELECT issuer FROM accounts WHERE id=$1)
            UNION ALL
            SELECT -r.id,r.title,CASE WHEN broadcast THEN 'channel' ELSE 'group' END,
-               NOT broadcast OR owner_id=$1,r.last_id
-           FROM rooms r JOIN members m ON m.room=r.id WHERE m.member=$1
-         ) SELECT p.*,coalesce(t.through_id,0),coalesce(
-            (SELECT count(*)::int FROM inbox i WHERE i.owner_id=$1 AND i.peer=p.peer
-               AND i.sender<>$1 AND i.pts>coalesce(t.through_id,0)),0)
-            FROM peers p LEFT JOIN receipts t ON t.peer=p.peer AND t.owner_id=$1
-            ORDER BY latest DESC,p.peer LIMIT 101 OFFSET $2")
+               NOT r.broadcast OR r.owner_id=$1,r.last_id,left(post.body,160),post.sent_at,post.sender
+           FROM rooms r JOIN members m ON m.room=r.id
+           LEFT JOIN posts post ON post.room=r.id AND post.id=r.last_id WHERE m.member=$1
+         ) SELECT p.*,coalesce(t.through_id,0) AS read,
+           CASE WHEN p.peer<0 THEN
+             (SELECT count(*)::int FROM posts WHERE room=-p.peer AND sender<>$1 AND id>coalesce(t.through_id,0))
+           ELSE
+             (SELECT count(*)::int FROM inbox i WHERE i.owner_id=$1 AND i.peer=p.peer
+               AND i.sender<>$1 AND i.pts>coalesce(t.through_id,0))
+           END unread
+           FROM peers p LEFT JOIN receipts t ON t.peer=p.peer AND t.owner_id=$1
+           ORDER BY p.sent_at DESC NULLS LAST,p.last DESC,p.peer LIMIT 101 OFFSET $2")
          .bind(me).bind(page.after).fetch_all(&app.db).await?;
-    let entries: Vec<_> = rows
-        .iter()
-        .take(100)
-        .map(|(id, name, kind, can, last, read, count)| {
-            json!({
-                "peer":id,"title":name,"kind":kind,"writable":can,"last":last,"read":read,
-                "unread":if *id<0 {last-read} else {*count}
-            })
-        })
-        .collect();
-    Ok(Json(
-        json!({"user_id":me,"dialogs":entries,"more":rows.len()>100}),
-    ))
+    let more = entries.len() > 100;
+    entries.truncate(100);
+    Ok(Json(json!({"user_id":me,"dialogs":entries,"more":more})))
 }
 async fn member(db: &PgPool, me: i64, room: i64) -> Result<()> {
     sqlx::query("SELECT 1 FROM members WHERE room=$1 AND member=$2")

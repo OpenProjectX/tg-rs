@@ -12,7 +12,7 @@ jar=$ANDROID_HOME/platforms/android-36/android.jar
 root=$PWD
 cd "$out"
 mkdir classes dex
-javac --release 8 -cp "$jar" -d classes "$src"
+javac --release 8 -cp "$jar" -d classes "$src" "$root/tests/android/EnterpriseStyle.java"
 cat > AndroidManifest.xml <<'MANIFEST'
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.tgrs.workspacetest">
  <uses-permission android:name="android.permission.INTERNET" />

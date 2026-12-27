@@ -4,7 +4,7 @@
 
 The Android changes live in the sibling Telegram-Android checkout under TMessagesProj/src/main. IntroActivity offers **Start Messaging** for Telegram and **Custom server** for tg-rs. The account menus also open EnterpriseActivity. Enter only an organization-approved HTTPS origin such as `https://chat.example.org`. Verify the selected HTTPS origin before entering a work password. LDAP sign-in sends credentials directly to that server, which binds to the configured directory. On OIDC deployments verify the issuer and device code before browser approval. Official account credentials, DC keys and the Telegram message database stay separate.
 
-Only the origin is saved. Leaving the workspace signs out through the server when reachable. Process loss or network failure may leave a session valid until expiry. The current UI polls recent history while the conversation is focused and displays the latest 100 messages. No background notifications, durable draft queue, automatic renewal or native Telegram chat synchronization are provided.
+Sign-in opens Chats. Use the pencil or Contacts to start a conversation. Back returns to Chats and backgrounds the app from there. Use Settings → Sign out to revoke the session when the server is reachable. Only the origin is saved to disk. Process loss or network failure may leave a session valid until expiry. The current UI polls recent history while the conversation is focused and displays the latest 100 messages. No background notifications, durable draft queue, automatic renewal or native Telegram chat synchronization are provided.
 
 Build from the sibling checkout with the Android SDK, its required NDKs, initialized submodules and Java 17. Use arm64-v8a for supported phones or x86_64 for an emulator. Copy each APK before building the next ABI. These are test-only debug artifacts. Use a dedicated test profile since the fork uses Telegram's beta package ID.
 
@@ -25,7 +25,7 @@ All paths use HTTPS. Send JSON except where indicated. GET /v1/config is public 
 
 | Method and path | Semantics |
 |---|---|
-| GET /v1/dialogs?after=0 | Directory and rooms, 100 per page. Increment the offset by the page length while more is true. Positive peers denote employees and negative peers denote rooms. |
+| GET /v1/dialogs?after=0 | Directory and rooms, 100 per page. The latest preview (up to 160 characters), sender and sent_at (Unix seconds) are null for empty chats. Unread totals exclude your own messages. Increment the offset by the page length while more is true. Positive peers denote employees and negative peers denote rooms. |
 | POST /v1/rooms | Send `{"title":"Engineering","members":[2,3],"broadcast":false}`. Creator included automatically. Membership is fixed at 2–500 people. Only the creator can post when broadcast is true. |
 | GET /v1/chats/{peer} | Latest 100 messages in chronological order. Use before or after with an exclusive message ID for older or newer pages. Check more. |
 | POST /v1/chats/{peer} | Send `{"body":"Hello","random_id":123}` with an optional file_id. Persist a fresh random_id for each send and reuse the exact payload on retry. |

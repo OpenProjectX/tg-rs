@@ -107,6 +107,13 @@ def main():
             msg = dict(random_id=peer, body="document", file_id=file)
             assert api(one, path, a, msg) == api(two, path, a, msg)
             assert api(two, path, b)["messages"][0]["body"] == "document"
+            def dialog(user):
+                return next((d for d in api(two, "dialogs", user)["dialogs"] if d["peer"] == peer), None)
+            assert dialog(e) is None
+            assert dialog(a)["unread"] == 0
+            row = dialog(b)
+            assert row["preview"] == "document" and row["sender"] == a_id
+            assert row["unread"] == 1 and row["sent_at"] > 0
             api(one, path, e, status=401)
             api(two, path, e, dict(body="no", random_id=1), 401)
             api(
@@ -124,7 +131,8 @@ def main():
         assert api(one, "chats/" + str(b_id), a, msg)["id"] == 1
         api(two, "chats/" + str(a_id) + "/read", b, dict(through=1))
         assert api(one, "chats/" + str(b_id), a)["messages"][0]["seen"]
-        assert api(one, "dialogs", b)["dialogs"]
+        row = next(d for d in api(one, "dialogs", b)["dialogs"] if d["peer"] == a_id)
+        assert row["preview"] == "hello" and row["unread"] == 0 and row["sent_at"] > 0
         api(two, "logout", e, {})
         api(one, "dialogs", e, status=401)
         aa = Client(two, enroll(one, token("alice")))

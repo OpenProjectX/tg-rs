@@ -24,7 +24,7 @@ def wait(pattern):
         layout = dump()
         labels = [n.get("text", "") for n in layout.iter()]
         for n in layout.iter():
-            if re.fullmatch(pattern, n.get("text", "")):
+            if re.fullmatch(pattern, n.get("text") or n.get("content-desc", "")):
                 return n
         time.sleep(0.2)
     raise AssertionError(labels)
@@ -37,11 +37,21 @@ adb("shell", "input", "keyevent", "4")
 click(tree.find(".//*[@text='Continue']"))
 pin = wait("[A-Z0-9]{4}-?[A-Z0-9]{4}").get("text")
 Path(os.environ["TCK_PIN"]).write_text(pin)
-click(wait("bob  ·  user.*"))
+wait("Chats")
+wait("From the server")
+click(wait("bob"))
 assert wait("From the server") is not None
 click(dump().find(".//*[@class='android.widget.EditText']"))
 adb("shell", "input", "text", "android-reply")
 adb("shell", "input", "keyevent", "4")
 click(wait("Send"))
 wait("android-reply")
+adb("shell", "input", "keyevent", "4")
+wait("You: android-reply")
+click(wait("Contacts"))
+wait("bob")
+click(wait("Settings"))
+wait("Sign out")
+adb("shell", "input", "keyevent", "4")
+wait("You: android-reply")
 print("PASS Android device grant, directory, incoming message and reply")
