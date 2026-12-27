@@ -231,6 +231,26 @@ pub async fn dispatch(
 ) -> Result<Vec<u8>> {
     let mut out = Output::default();
     let data = unwrap_init(data, layer)?;
+    // Android still serializes the legacy flags/pts/[total_limit]/date/qts form.
+    let normalized;
+    let data = if layer == 237 && word(data, 0)? == 0x25939651 {
+        let flags = word(data, 4)?;
+        if flags > 1 || data.len() != 20 + 4 * flags as usize {
+            return Err(Error::Bad);
+        }
+        normalized = f::updates::GetDifference {
+            pts: word(data, 8)? as i32,
+            pts_limit: None,
+            pts_total_limit: None,
+            date: word(data, data.len() - 8)? as i32,
+            qts: word(data, data.len() - 4)? as i32,
+            qts_limit: None,
+        }
+        .to_bytes();
+        normalized.as_slice()
+    } else {
+        data
+    };
     match word(data, 0)? {
         f::help::GetConfig::CONSTRUCTOR_ID if data.len() == 4 => {
             // This private deployment has one logical DC. Keep the enrolled
@@ -340,15 +360,20 @@ pub async fn dispatch(
             out.put(count);
         }
         f::messages::GetDialogs::CONSTRUCTOR_ID => {
-            if word(data, 4)? & !1 != 0
+            let flags = word(data, 4)?;
+            let offset = if flags & 2 == 0 { 16 } else { 20 };
+            if flags & !3 != 0
                 || !matches!(
-                    word(data, 16)?,
+                    word(data, offset)?,
                     0x7f3b18ea | 0xdde8a54c | t::InputPeerSelf::CONSTRUCTOR_ID
                 )
             {
                 return Err(Error::Bad);
             }
             let req: f::messages::GetDialogs = parse(data)?;
+            if req.folder_id.unwrap_or(0) != 0 {
+                return Err(Error::Rpc(400, "FOLDER_ID_INVALID"));
+            }
             if req.limit <= 0 || req.offset_id < 0 || req.offset_date < 0 || req.hash != 0 {
                 return Err(Error::Bad);
             }
@@ -367,6 +392,27 @@ pub async fn dispatch(
             } else {
                 out.put(t::messages::Dialogs::CONSTRUCTOR_ID);
                 out.put(0i32)
+            }
+            if layer == 237 && rows.is_empty() && req.offset_id == 0 && req.offset_date == 0 {
+                // An empty self dialog has no fabricated message or journal event.
+                let name: String =
+                    sqlx::query_scalar("SELECT display_name FROM accounts WHERE id=$1")
+                        .bind(me)
+                        .fetch_one(db)
+                        .await?;
+                out.vector(1);
+                out.put(t::Dialog::CONSTRUCTOR_ID);
+                out.put(0i32);
+                out.peer(me);
+                for _ in 0..7 {
+                    out.put(0i32);
+                }
+                out.put(0x99622c0cu32);
+                out.put(0i32);
+                out.vector(0);
+                out.vector(0);
+                out.users(me, [(me, name)].into_iter().collect());
+                return Ok(out.0);
             }
             out.vector(rows.len());
             let peers: Vec<i64> = rows.iter().map(|r| r.peer).collect();
@@ -392,7 +438,7 @@ pub async fn dispatch(
             out.page(me, &rows, &[], Page::Dialogs);
         }
         f::messages::SendMessage::CONSTRUCTOR_ID => {
-            if word(data, 4)? & !0x62 != 0 {
+            if word(data, 4)? & !0xe2 != 0 {
                 return Err(Error::Bad);
             }
             string_bound(data, 8 + peer_size(word(data, 8)?)?)?;

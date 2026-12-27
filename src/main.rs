@@ -213,6 +213,7 @@ async fn main() -> Result<()> {
         .route("/api", post(wire::handle))
         .route("/metrics", get(metrics::metrics))
         .route("/v1/config", get(workspace::discovery))
+        .route("/v1/rpc", post(workspace::mobile_rpc))
         .route("/v1/dialogs", get(workspace::dialogs))
         .route("/v1/rooms", post(workspace::create))
         .route(

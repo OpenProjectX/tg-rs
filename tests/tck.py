@@ -93,6 +93,18 @@ def main():
         a, b, e = [enroll(one, token(name)) for name in ("alice", "bob", "eve")]
         print("PASS Keycloak introspection and PostgreSQL provisioning")
         a_id, b_id = a["user_id"], b["user_id"]
+        # Android layer 237 sends a folder flag and the older getDifference layout.
+        dialogs_req = struct.pack("<7Iq", 0xa0f4cb4f, 2, 0, 0, 0, 0x7f3b18ea, 20, 0)
+        api(one, "rpc", raw=dialogs_req, status=401)
+        response = api(one, "rpc", a, raw=dialogs_req)
+        assert struct.unpack_from("<5I", response) == (0x2dfdd993, 0, 0x1cb5c415, 1, 0xfc89f7f3)
+        assert struct.unpack_from("<q", response, 28)[0] == a_id
+        state = api(two, "rpc", a, raw=struct.pack("<I", 0xedd4882a))
+        assert struct.unpack_from("<II", state) == (0xa56c2a3e, 0)
+        diff = struct.pack("<6I", 0x25939651, 1, 0, 1000, 1, 0)
+        assert struct.unpack_from("<I", api(one, "rpc", a, raw=diff))[0] == 0x5d75a138
+        assert struct.unpack_from("<I", api(one, "rpc", a, raw=b"bad"))[0] == 0x2144ca19
+        print("PASS authenticated Android TL transport, empty self dialog and initial state")
         initial = api(two, "dialogs", a)["dialogs"]
         assert len(initial) == 3 and initial[0]["kind"] == "saved"
         assert initial[0]["peer"] == a_id and initial[0]["last"] == 0
@@ -137,6 +149,7 @@ def main():
         assert row["preview"] == "hello" and row["unread"] == 0 and row["sent_at"] > 0
         api(two, "logout", e, {})
         api(one, "dialogs", e, status=401)
+        api(one, "rpc", e, raw=dialogs_req, status=401)
         aa = Client(two, enroll(one, token("alice")))
         bb = Client(one, enroll(two, token("bob")))
         init = f.InitConnectionRequest(

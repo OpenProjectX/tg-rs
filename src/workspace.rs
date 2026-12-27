@@ -60,6 +60,32 @@ pub async fn authenticate(app: &Shared, h: &HeaderMap) -> Result<(i64, i64)> {
         .bind(Sha256::digest(token.as_bytes()).as_slice()).bind(issuer).fetch_optional(&app.db).await?.ok_or(Error::Denied)
 }
 
+/// An enrolled fork sends a boxed TL request over authenticated HTTPS.
+/// Unlike /api there is no MTProto envelope on this transport.
+pub async fn mobile_rpc(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    body: Bytes,
+) -> Result<impl axum::response::IntoResponse> {
+    let _permit = app.slots.try_acquire().map_err(|_| Error::Busy)?;
+    let (me, kid) = authenticate(&app, &h).await?;
+    let mut tx = app.db.begin().await?;
+    let result = rpc::dispatch(&mut tx, me, kid, 237, &body).await;
+    let bytes = match result {
+        Ok(bytes) => {
+            tx.commit().await?;
+            bytes
+        }
+        Err(Error::Rpc(code, text)) => rpc::error(code, text),
+        Err(Error::Bad) => rpc::error(400, "INPUT_INVALID"),
+        Err(other) => return Err(other),
+    };
+    Ok((
+        [(axum::http::header::CONTENT_TYPE, "application/octet-stream")],
+        bytes,
+    ))
+}
+
 #[derive(Deserialize)]
 pub struct Create {
     title: String,

@@ -165,6 +165,7 @@ pub fn derive(secret: &[u8; 32], nonce: &[u8]) -> [u8; 256] {
 
 #[derive(Serialize)]
 pub struct Device {
+    display_name: String,
     user_id: i64,
     auth_key: String,
     api_token: String,
@@ -233,6 +234,7 @@ pub async fn issue(
         .await?;
     tx.commit().await?;
     Ok(Device {
+        display_name: name.to_owned(),
         user_id,
         auth_key: hex::encode(key),
         api_token,
