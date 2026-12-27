@@ -30,6 +30,9 @@ with ExitStack() as stack:
         def do_GET(self):
             assert self.path.startswith("/v1/") or self.path == "/api"
             payload=self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            if self.path=="/api" and pin.with_suffix(".offline").exists():
+                self.send_error(503)
+                return
             r = web.request(
                 self.command,
                 url + self.path,
@@ -88,12 +91,13 @@ with ExitStack() as stack:
         time.sleep(0.5)
     assert pin.exists(), "no device code displayed"
     token.approve(pin.read_text())
-    assert proc.wait(timeout=270) == 0
+    assert proc.wait(timeout=420) == 0
     assert (
         api(url, "chats/" + str(alice["user_id"]), bob)["messages"][-1]["body"]
         == "android-reply"
     )
     assert [m["body"] for m in api(url, "chats/" + str(alice["user_id"]), alice)["messages"]] == ["private-note"]
     room = next(d for d in api(url, "dialogs", bob)["dialogs"] if d["title"] == "Platform")
-    assert api(url,"chats/" + str(room["peer"]),bob)["messages"][-1]["body"] == "group-note"
+    assert [m["body"] for m in api(url,"chats/" + str(room["peer"]),bob)["messages"]] == ["group-note","offline-note"]
+    print("PASS exactly one delivery across offline restart")
     print("PASS group delivered to second employee")

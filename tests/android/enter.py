@@ -23,7 +23,7 @@ def wait(pattern):
     for _ in range(20):
         layout = dump()
         labels = [n.get("text") or n.get("content-desc","") for n in layout.iter()]
-        if "Turn on notifications" in labels or any("send you notifications?" in label for label in labels):
+        if "Turn on notifications" in labels or any("send you notifications?" in label or "access photos and videos" in label for label in labels):
             adb("shell","input","keyevent","4")
             continue
         for n in layout.iter():
@@ -46,6 +46,13 @@ if "TCK_PIN" not in os.environ:
 pin = wait("[A-Z0-9]{4}-?[A-Z0-9]{4}").get("text")
 Path(os.environ["TCK_PIN"]).write_text(pin)
 wait("Chats")
+def restart():
+    pkg = "org.telegram.messenger.beta"
+    adb("shell","am","force-stop",pkg)
+    adb("shell","am","start","-W","-n",pkg+"/org.telegram.ui.LaunchActivity")
+    wait("Chats")
+restart()
+print("PASS cold restart without another sign-in")
 # The native RecyclerView draws the preview itself. Only the search field
 # above the first row has a stable accessibility node on all Android versions.
 search=wait("Search Chats")
@@ -102,3 +109,16 @@ x,y,r,b=map(int,re.findall(r"\d+",wait("Send").get("bounds")))
 adb("shell","input","tap",str(r-(b-y)//2),str((y+b)//2))
 wait("(?is).*group-note.*Sent at.*")
 print("PASS native group creation and messaging")
+
+offline=Path(os.environ["TCK_PIN"]).with_suffix(".offline")
+offline.touch()
+click(wait("Message"))
+adb("shell","input","text","offline-note")
+time.sleep(2)
+x,y,r,b=map(int,re.findall(r"\d+",wait("Send").get("bounds")))
+adb("shell","input","tap",str(r-(b-y)//2),str((y+b)//2))
+time.sleep(4)
+restart()
+time.sleep(4)
+offline.unlink()
+time.sleep(16)
