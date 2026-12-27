@@ -139,14 +139,15 @@ pub async fn dialogs(
     }
     let mut entries: Vec<Dialog> = sqlx::query_as(
         "WITH peers AS (
-           SELECT a.id peer,a.display_name title,'user' kind,true writable,
+           SELECT a.id peer,CASE WHEN a.id=$1 THEN 'Saved Messages' ELSE a.display_name END title,
+               CASE WHEN a.id=$1 THEN 'saved' ELSE 'user' END kind,true writable,
                coalesce(d.pts,0) AS last,d.preview,d.sent_at,d.sender
            FROM accounts a LEFT JOIN LATERAL (
                SELECT i.pts,left(m.body,160) preview,m.sent_at,m.sender
                FROM inbox i JOIN messages m USING(sender,random_id)
                WHERE i.owner_id=$1 AND i.peer=a.id ORDER BY i.pts DESC LIMIT 1
            ) d ON true
-           WHERE a.id<>$1 AND a.enabled AND a.issuer=(SELECT issuer FROM accounts WHERE id=$1)
+           WHERE a.enabled AND a.issuer=(SELECT issuer FROM accounts WHERE id=$1)
            UNION ALL
            SELECT -r.id,r.title,CASE WHEN broadcast THEN 'channel' ELSE 'group' END,
                NOT r.broadcast OR r.owner_id=$1,r.last_id,left(post.body,160),post.sent_at,post.sender
@@ -160,7 +161,7 @@ pub async fn dialogs(
                AND i.sender<>$1 AND i.pts>coalesce(t.through_id,0))
            END unread
            FROM peers p LEFT JOIN receipts t ON t.peer=p.peer AND t.owner_id=$1
-           ORDER BY p.sent_at DESC NULLS LAST,p.last DESC,p.peer LIMIT 101 OFFSET $2")
+           ORDER BY p.sent_at DESC NULLS LAST,p.last DESC,(p.peer=$1) DESC,p.peer LIMIT 101 OFFSET $2")
          .bind(me).bind(page.after).fetch_all(&app.db).await?;
     let more = entries.len() > 100;
     entries.truncate(100);
@@ -210,7 +211,7 @@ pub async fn history(
     }
     let query = if peer > 0 {
         "SELECT i.pts id,m.sender,a.display_name name,m.body,m.sent_at,m.file_id,f.name filename,
-            coalesce(other.pts<=r.through_id,false) seen FROM inbox i JOIN messages m USING(sender,random_id)
+            ($1=$2 OR coalesce(other.pts<=r.through_id,false)) seen FROM inbox i JOIN messages m USING(sender,random_id)
          JOIN accounts a ON a.id=m.sender LEFT JOIN files f ON m.file_id=f.id
          LEFT JOIN inbox other ON other.sender=m.sender AND other.random_id=m.random_id AND other.owner_id=$2
          LEFT JOIN receipts r ON r.owner_id=$2 AND r.peer=$1
@@ -321,8 +322,21 @@ pub async fn mark(
     Ok(Json(json!({"pts":pts,"pts_count":count})))
 }
 pub async fn read(db: &mut PgConnection, me: i64, peer: i64, through: i32) -> Result<(i32, i32)> {
-    if through <= 0 || peer == me || peer == 0 {
+    if through <= 0 || peer == 0 {
         return Err(Error::Bad);
+    }
+    if peer == me {
+        // Saved Messages are always read. Never generate a second journal event.
+        let pts = sqlx::query_scalar(
+            "SELECT a.pts FROM accounts a JOIN inbox i ON i.owner_id=a.id
+            WHERE a.id=$1 AND i.peer=$1 AND i.pts=$2",
+        )
+        .bind(me)
+        .bind(through)
+        .fetch_optional(db)
+        .await?
+        .ok_or(Error::Bad)?;
+        return Ok((pts, 0));
     }
     if peer < 0 {
         sqlx::query("SELECT 1 FROM members m JOIN rooms r ON m.room=r.id WHERE m.member=$1 AND r.id=$2 AND last_id>=$3")

@@ -14,7 +14,20 @@ final class EnterpriseStyle {
             settings = android.R.drawable.ic_menu_preferences, compose = android.R.drawable.ic_menu_edit,
             group = android.R.drawable.ic_menu_add, attach = android.R.drawable.ic_menu_add, send = android.R.drawable.ic_menu_send;
 
-    Drawable avatar(long id, String title, int size) {
+    android.view.View dialog(android.content.Context context, long id, String title,
+            String preview, int date, int unread, boolean saved, boolean outgoing) {
+        android.widget.LinearLayout row = new android.widget.LinearLayout(context);
+        row.setOrientation(android.widget.LinearLayout.VERTICAL);
+        for (String value : new String[]{title, preview}) {
+            android.widget.TextView label = new android.widget.TextView(context);
+            label.setText(value);
+            row.addView(label);
+        }
+        row.setMinimumHeight(120);
+        return row;
+    }
+
+    Drawable avatar(long id, String title, int size, boolean saved) {
         return new ColorDrawable(accent);
     }
 }

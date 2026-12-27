@@ -128,8 +128,16 @@ fn parse<T: Deserializable + Serializable>(data: &[u8]) -> Result<T> {
     }
     Ok(value)
 }
-fn peer(p: tl::enums::InputPeer) -> Result<i64> {
+fn peer_size(constructor: u32) -> Result<usize> {
+    match constructor {
+        t::InputPeerSelf::CONSTRUCTOR_ID => Ok(4),
+        t::InputPeerUser::CONSTRUCTOR_ID => Ok(20),
+        _ => Err(Error::Bad),
+    }
+}
+fn peer(p: tl::enums::InputPeer, me: i64) -> Result<i64> {
     match p {
+        tl::enums::InputPeer::PeerSelf => Ok(me),
         tl::enums::InputPeer::User(u) if u.user_id > 0 && u.access_hash == 0 => Ok(u.user_id),
         _ => Err(Error::Rpc(400, "PEER_ID_INVALID")),
     }
@@ -206,7 +214,7 @@ async fn unread_at(db: &mut PgConnection, me: i64, pts: i32) -> Result<i32> {
  SELECT peer,max(through_id) AS last_read FROM read_updates
  WHERE owner_id=$1 AND NOT outgoing AND pts<=$2 GROUP BY peer)
  SELECT count(*)::integer FROM inbox i LEFT JOIN markers m USING(peer)
- WHERE i.owner_id=$1 AND i.sender=i.peer AND i.pts<= $2 AND i.pts>coalesce(m.last_read,0)",
+ WHERE i.owner_id=$1 AND i.sender<>$1 AND i.sender=i.peer AND i.pts<= $2 AND i.pts>coalesce(m.last_read,0)",
     )
     .bind(me)
     .bind(pts)
@@ -314,11 +322,9 @@ pub async fn dispatch(
             out.users(me, entries.into_iter().collect());
         }
         f::messages::ReadHistory::CONSTRUCTOR_ID => {
-            if word(data, 4)? != t::InputPeerUser::CONSTRUCTOR_ID {
-                return Err(Error::Bad);
-            }
+            peer_size(word(data, 4)?)?;
             let req: f::messages::ReadHistory = parse(data)?;
-            let to = peer(req.peer)?;
+            let to = peer(req.peer, me)?;
             let through: Option<i32> = sqlx::query_scalar(
                 "SELECT max(pts) FROM inbox WHERE owner_id=$1 AND peer=$2 AND ($3=0 OR pts<=$3)",
             )
@@ -334,7 +340,12 @@ pub async fn dispatch(
             out.put(count);
         }
         f::messages::GetDialogs::CONSTRUCTOR_ID => {
-            if word(data, 4)? & !1 != 0 || !matches!(word(data, 16)?, 0x7f3b18ea | 0xdde8a54c) {
+            if word(data, 4)? & !1 != 0
+                || !matches!(
+                    word(data, 16)?,
+                    0x7f3b18ea | 0xdde8a54c | t::InputPeerSelf::CONSTRUCTOR_ID
+                )
+            {
                 return Err(Error::Bad);
             }
             let req: f::messages::GetDialogs = parse(data)?;
@@ -363,7 +374,7 @@ pub async fn dispatch(
                "SELECT coalesce(r.through_id,0),
                  coalesce((SELECT i.pts FROM inbox i JOIN inbox other USING(sender,random_id)
                      WHERE other.owner_id=p.id AND other.pts=o.through_id AND i.owner_id=$1),0),
-                 (SELECT count(*)::int FROM inbox i WHERE i.owner_id=$1 AND i.peer=p.id AND i.sender=p.id AND i.pts>coalesce(r.through_id,0))
+                 (SELECT count(*)::int FROM inbox i WHERE i.owner_id=$1 AND i.peer=p.id AND i.sender<>$1 AND i.sender=p.id AND i.pts>coalesce(r.through_id,0))
                 FROM unnest($2::bigint[]) WITH ORDINALITY p(id,n)
                 LEFT JOIN receipts r ON r.owner_id=$1 AND r.peer=p.id
                 LEFT JOIN receipts o ON o.owner_id=p.id AND o.peer=$1 ORDER BY p.n")
@@ -381,12 +392,12 @@ pub async fn dispatch(
             out.page(me, &rows, &[], Page::Dialogs);
         }
         f::messages::SendMessage::CONSTRUCTOR_ID => {
-            if word(data, 4)? & !0x62 != 0 || word(data, 8)? != t::InputPeerUser::CONSTRUCTOR_ID {
+            if word(data, 4)? & !0x62 != 0 {
                 return Err(Error::Bad);
             }
-            string_bound(data, 28)?;
+            string_bound(data, 8 + peer_size(word(data, 8)?)?)?;
             let req: f::messages::SendMessage = parse(data)?;
-            let to = peer(req.peer)?;
+            let to = peer(req.peer, me)?;
             let (pts, date) = send(db, me, to, req.random_id, &req.message, None).await?;
             out.put(t::UpdateShortSentMessage::CONSTRUCTOR_ID);
             out.put(2i32);
@@ -396,11 +407,9 @@ pub async fn dispatch(
             out.put(date);
         }
         f::messages::GetHistory::CONSTRUCTOR_ID => {
-            if word(data, 4)? != t::InputPeerUser::CONSTRUCTOR_ID {
-                return Err(Error::Bad);
-            }
+            peer_size(word(data, 4)?)?;
             let req: f::messages::GetHistory = parse(data)?;
-            let to = peer(req.peer)?;
+            let to = peer(req.peer, me)?;
             if req.add_offset != 0
                 || req.hash != 0
                 || req.limit <= 0
@@ -473,7 +482,7 @@ pub async fn dispatch(
                         .await?;
                 let receipts:Vec<Receipt>=sqlx::query_as(
                     "SELECT r.peer,a.display_name,r.pts,r.outgoing,r.through_id,
-                     (SELECT count(*)::int FROM inbox i WHERE i.owner_id=$1 AND i.peer=r.peer AND i.sender=r.peer AND i.pts>r.through_id AND i.pts<=r.pts) unread
+                     (SELECT count(*)::int FROM inbox i WHERE i.owner_id=$1 AND i.peer=r.peer AND i.sender<>$1 AND i.sender=r.peer AND i.pts>r.through_id AND i.pts<=r.pts) unread
                      FROM read_updates r JOIN accounts a ON r.peer=a.id WHERE r.owner_id=$1 AND r.pts>$2 AND r.pts<=$3 ORDER BY r.pts")
                     .bind(me).bind(req.pts).bind(end).fetch_all(&mut *db).await?;
                 let more = end < head;
@@ -546,7 +555,7 @@ pub async fn send(
     text: &str,
     file: Option<&str>,
 ) -> Result<(i32, i32)> {
-    if to == me || text.trim().is_empty() || text.contains('\0') || text.chars().count() > 4096 {
+    if text.trim().is_empty() || text.contains('\0') || text.chars().count() > 4096 {
         return Err(Error::Bad);
     }
     // Canonical locking also serializes simultaneous retries from different devices.
@@ -557,7 +566,7 @@ pub async fn send(
     .bind(to)
     .fetch_all(&mut *db)
     .await?;
-    if members.len() != 2 {
+    if members.len() != 1 + usize::from(to != me) {
         return Err(Error::Rpc(400, "PEER_ID_INVALID"));
     }
     let old: Option<(i32, i32, i64, String,Option<String>)> = sqlx::query_as(

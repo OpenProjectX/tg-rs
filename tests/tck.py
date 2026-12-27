@@ -93,7 +93,9 @@ def main():
         a, b, e = [enroll(one, token(name)) for name in ("alice", "bob", "eve")]
         print("PASS Keycloak introspection and PostgreSQL provisioning")
         a_id, b_id = a["user_id"], b["user_id"]
-        assert len(api(two, "dialogs", a)["dialogs"]) == 2
+        initial = api(two, "dialogs", a)["dialogs"]
+        assert len(initial) == 3 and initial[0]["kind"] == "saved"
+        assert initial[0]["peer"] == a_id and initial[0]["last"] == 0
         file = api(one, "files?name=test.txt", a, raw=b"confidential")["file_id"]
         api(one, "files/" + file, e, status=401)
         for broadcast in [True, False]:
@@ -159,6 +161,27 @@ def main():
         transport(one, a, "target/tck/td", b_id)
         transport(two, b, "target/tck/debug/grammers-tck", a_id)
         assert aa.history(b_id).messages[0].message == "target/tck/debug/grammers-tck"
+        saved = "chats/" + str(a_id)
+        private = api(one, "files?name=private.txt", a, raw=b"private")["file_id"]
+        note = dict(body="only me", random_id=1934, file_id=private)
+        before = aa.call(f.updates.GetStateRequest())
+        first = api(one, saved, a, note)
+        assert api(two, saved, a, note) == first
+        assert first["id"] == before.pts + 1
+        assert api(one, saved + "/read", a, dict(through=first["id"]))["pts_count"] == 0
+        assert api(two, saved, a)["messages"][0]["seen"]
+        assert all(m["body"] != "only me" for m in api(two, saved, b)["messages"])
+        api(two, "files/" + private, b, status=401)
+        peer_self = t.InputPeerSelf()
+        ack = aa.call(f.messages.SendMessageRequest(peer_self, "from wire", random_id=1935))
+        assert ack.pts == first["id"] + 1
+        history = aa.call(f.messages.GetHistoryRequest(peer_self, 0, None, 0, 20, 0, 0, 0))
+        assert [m.message for m in history.messages] == ["from wire", "only me"]
+        assert aa.call(f.messages.ReadHistoryRequest(peer_self, ack.id)).pts_count == 0
+        assert aa.call(f.updates.GetStateRequest()).unread_count == before.unread_count
+        row = next(d for d in api(two, "dialogs", a)["dialogs"] if d["kind"] == "saved")
+        assert row["preview"] == "from wire" and row["unread"] == 0
+        print("PASS private Saved Messages across HTTPS and MTProto")
         assert b"tg_requests_total" in web.get(one + "/metrics", timeout=5).content
         print(
             "PASS initialization, contacts, dialogs, read updates and cross-node logout"
