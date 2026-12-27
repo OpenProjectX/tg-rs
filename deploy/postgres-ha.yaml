@@ -1,0 +1,27 @@
+# Requires CloudNativePG 1.28 with a provisioner and three schedulable zones.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: tg-db
+spec:
+  instances: 3
+  imageName: ghcr.io/cloudnative-pg/postgresql:17
+  bootstrap:
+    initdb:
+      database: tg
+      owner: tg_owner
+  storage:
+    size: 100Gi
+  affinity:
+    enablePodAntiAffinity: true
+    podAntiAffinityType: required
+    topologyKey: topology.kubernetes.io/zone
+  postgresql:
+    parameters:
+      synchronous_commit: "on"
+      max_connections: "200"
+    synchronous:
+      method: any
+      number: 1
+      dataDurability: required
+      failoverQuorum: true

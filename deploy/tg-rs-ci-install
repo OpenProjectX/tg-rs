@@ -1,0 +1,50 @@
+#!/bin/bash
+# Forced command. No shell, arbitrary path, or migration privileges.
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+[[ ${SSH_ORIGINAL_COMMAND:-} =~ ^install\ ([a-f0-9]{40})\ ([a-f0-9]{64})$ ]] || exit 64
+revision=${BASH_REMATCH[1]}
+digest=${BASH_REMATCH[2]}
+cd /opt/tg-rs
+exec 9>/run/lock/tg-rs-install.lock
+flock -w 90 9
+previous=$(readlink -e current)
+test -x "$previous/tg-rs"
+tmp=$(mktemp -d .deploy.XXXXXXXX)
+trap 'rm -rf -- "$tmp"' EXIT
+timeout 120 head -c 67108865 > "$tmp/tg-rs"
+test "$(stat -c %s "$tmp/tg-rs")" -le 67108864
+echo "$digest  $tmp/tg-rs" | sha256sum -c -
+[[ $(head -c 4 "$tmp/tg-rs") == $'\x7fELF' ]]
+target="$PWD/releases/gha-$revision-${digest:0:12}"
+if [[ -d $target ]]; then
+    cmp "$tmp/tg-rs" "$target/tg-rs"
+else
+    mkdir -m755 "$tmp/release"
+    install -m755 "$tmp/tg-rs" "$tmp/release/tg-rs"
+    mv -T "$tmp/release" "$target"
+fi
+activate() {
+    ln -s "$1" "$tmp/next"
+    mv -Tf "$tmp/next" current
+}
+healthy() {
+    for attempt in {1..20}; do
+        if curl -fsS --max-time 3 http://127.0.0.1:18082/ready 2>/dev/null &&
+            systemctl is-active --quiet tg-rs; then return 0; fi
+        sleep 1
+    done
+    return 1
+}
+activate "$target"
+if ! systemctl restart tg-rs || ! healthy; then
+    echo "Deployment failed, restoring $previous" >&2
+    activate "$previous"
+    systemctl restart tg-rs
+    healthy
+    exit 1
+fi
+echo "Active release $target"
+ls -1dt releases/gha-* | tail -n +6 | while read -r old; do
+    [[ $PWD/$old == "$target" || $PWD/$old == "$previous" ]] || rm -rf -- "$old"
+done

@@ -1,0 +1,161 @@
+"""Live compatibility kit. Both native helpers seal and open the same RPCs."""
+
+import hashlib
+import struct
+import subprocess
+import time
+from containers import services
+from e2e import node
+from chat import f, t, Client, BinaryReader
+import requests
+
+web = requests.Session()
+web.trust_env = False
+
+
+def api(url, path, device=None, data=None, status=200, raw=None):
+    headers = {} if not device else {"Authorization": "Bearer " + device["api_token"]}
+    r = web.request(
+        "POST" if data is not None or raw is not None else "GET",
+        url + "/v1/" + path,
+        headers=headers,
+        json=data,
+        data=raw,
+        timeout=12,
+    )
+    assert r.status_code == status, (
+        path,
+        r.status_code,
+        r.text[:80] if status == 200 else "",
+    )
+    if status == 200:
+        return r.json() if "json" in r.headers.get("Content-Type", "") else r.content
+
+
+def enroll(url, token):
+    r = web.post(
+        url + "/v1/session",
+        headers={"Authorization": "Bearer " + token, "X-TG-Layer": "233"},
+        timeout=10,
+    )
+    assert r.ok, r.status_code
+    return r.json()
+
+
+def transport(url, d, helper, recipient):
+    key = bytes.fromhex(d["auth_key"])
+    prefix = (
+        key
+        + hashlib.sha1(key).digest()[-8:]
+        + struct.pack("<qq", d["salt"], d["session_id"])
+    )
+
+    def run(mode, body):
+        return subprocess.check_output([helper, mode], input=prefix + body)
+
+    state = bytes(f.updates.GetStateRequest())
+    if "grammers" in helper:
+        assert state == run("state", b"")
+    peer = t.InputPeerUser(recipient, 0)
+    send = bytes(f.messages.SendMessageRequest(peer, helper, random_id=999))
+    queries = [
+        (state, t.updates.State),
+        (bytes(f.contacts.SearchRequest("bob", 10)), t.contacts.Found),
+        (send, t.UpdateShortSentMessage),
+        (send, t.UpdateShortSentMessage),
+        (
+            bytes(f.messages.GetHistoryRequest(peer, 0, None, 0, 50, 0, 0, 0)),
+            t.messages.Messages,
+        ),
+    ]
+    responses = []
+    for i, (req, expected) in enumerate(queries):
+        mid = (time.time_ns() * (1 << 32) // 10**9) & ~3
+        frame = run("seal", struct.pack("<qii", mid, 2 * i + 1, len(req)) + req)
+        res = web.post(url + "/api", data=frame, timeout=5)
+        assert res.ok, res.status_code
+        body = run("open", res.content)
+        _, seq, n, tag, ref = struct.unpack_from("<qiiIq", body)
+        assert (seq, n, tag, ref) == (2 * i + 1, len(body) - 16, 0xF35C6D01, mid)
+        obj = BinaryReader(body[28:]).tgread_object()
+        assert isinstance(obj, expected)
+        responses.append(obj)
+        assert web.post(url + "/api", data=frame, timeout=5).status_code == 401
+    assert responses[2].id == responses[3].id == responses[4].messages[0].id
+    assert responses[4].messages[0].message == helper
+    assert sum(m.message == helper for m in responses[4].messages) == 1
+    print("PASS native wire interoperability", helper)
+
+
+def main():
+    with services() as (env, token), node(**env) as (one, _), node(**env) as (two, _):
+        assert api(one, "config")["issuer"] == env["TG_ISSUER"]
+        a, b, e = [enroll(one, token(name)) for name in ("alice", "bob", "eve")]
+        print("PASS Keycloak introspection and PostgreSQL provisioning")
+        a_id, b_id = a["user_id"], b["user_id"]
+        assert len(api(two, "dialogs", a)["dialogs"]) == 2
+        file = api(one, "files?name=test.txt", a, raw=b"confidential")["file_id"]
+        api(one, "files/" + file, e, status=401)
+        for broadcast in [True, False]:
+            peer = api(
+                one,
+                "rooms",
+                a,
+                dict(title="Engineering", members=[b_id], broadcast=broadcast),
+            )["peer"]
+            path = "chats/" + str(peer)
+            msg = dict(random_id=peer, body="document", file_id=file)
+            assert api(one, path, a, msg) == api(two, path, a, msg)
+            assert api(two, path, b)["messages"][0]["body"] == "document"
+            api(one, path, e, status=401)
+            api(two, path, e, dict(body="no", random_id=1), 401)
+            api(
+                two,
+                path,
+                b,
+                dict(body="reply", random_id=peer),
+                401 if broadcast else 200,
+            )
+            api(two, path + "/read", b, dict(through=1))
+            assert api(two, "files/" + file, b) == b"confidential"
+            api(one, "files/" + file, e, status=401)
+        print("PASS group and channel permissions, MinIO attachment ACLs")
+        msg = dict(random_id=111, body="hello", file_id=file)
+        assert api(one, "chats/" + str(b_id), a, msg)["id"] == 1
+        api(two, "chats/" + str(a_id) + "/read", b, dict(through=1))
+        assert api(one, "chats/" + str(b_id), a)["messages"][0]["seen"]
+        assert api(one, "dialogs", b)["dialogs"]
+        api(two, "logout", e, {})
+        api(one, "dialogs", e, status=401)
+        aa = Client(two, enroll(one, token("alice")))
+        bb = Client(one, enroll(two, token("bob")))
+        init = f.InitConnectionRequest(
+            1, "TCK", "test", "1", "en", "", "en", f.help.GetConfigRequest()
+        )
+        assert aa.call(f.InvokeWithLayerRequest(233, init)).message_length_max == 4096
+        assert len(aa.call(f.contacts.GetContactsRequest(0)).contacts) == 2
+        assert aa.changes(1).other_updates[0].max_id == 1
+        assert bb.changes(1).other_updates[0].max_id == 1
+        ack = aa.send(b_id, "native receipt", 777)
+        dialogs = bb.call(
+            f.messages.GetDialogsRequest(None, 0, t.InputPeerEmpty(), 20, 0)
+        )
+        assert dialogs.dialogs[0].unread_count == 1
+        assert bb.call(f.updates.GetStateRequest()).unread_count == 1
+        read = f.messages.ReadHistoryRequest(
+            t.InputPeerUser(a_id, 0), dialogs.dialogs[0].top_message
+        )
+        assert bb.call(read).pts_count == 1 and bb.call(read).pts_count == 0
+        assert bb.call(f.updates.GetStateRequest()).unread_count == 0
+        assert aa.changes(ack.pts).other_updates[0].max_id == ack.id
+        transport(one, a, "target/tck/td", b_id)
+        transport(two, b, "target/tck/debug/grammers-tck", a_id)
+        assert aa.history(b_id).messages[0].message == "target/tck/debug/grammers-tck"
+        assert b"tg_requests_total" in web.get(one + "/metrics", timeout=5).content
+        print(
+            "PASS initialization, contacts, dialogs, read updates and cross-node logout"
+        )
+
+
+if __name__ == "__main__":
+    main()

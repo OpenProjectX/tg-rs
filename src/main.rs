@@ -1,0 +1,244 @@
+#![forbid(unsafe_code)]
+mod auth;
+mod metrics;
+mod negotiation;
+mod notify;
+mod rpc;
+mod wire;
+mod workspace;
+
+use anyhow::{Context, Result, ensure};
+use axum::{
+    Router,
+    extract::DefaultBodyLimit,
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use sqlx::{PgPool, postgres::PgPoolOptions};
+use std::{
+    env,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::signal::unix::{SignalKind, signal};
+use tower_http::timeout::TimeoutLayer;
+
+struct App {
+    db: PgPool,
+    rsa: Option<openssl::rsa::Rsa<openssl::pkey::Private>>,
+    files: Option<Box<dyn object_store::ObjectStore>>,
+    secret: [u8; 32],
+    idp: Option<auth::Provider>,
+    slots: tokio::sync::Semaphore,
+    transfers: tokio::sync::Semaphore,
+    waiting: tokio::sync::Semaphore,
+    hints: notify::Hints,
+}
+type Shared = Arc<App>;
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+#[derive(Debug)]
+enum Error {
+    Denied,
+    Bad,
+    Busy,
+    Limit,
+    Rpc(i32, &'static str),
+}
+impl From<sqlx::Error> for Error {
+    fn from(e: sqlx::Error) -> Self {
+        tracing::error!(code=?e.as_database_error().and_then(|d|d.code()),"database request failed");
+        Self::Busy
+    }
+}
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Denied => StatusCode::UNAUTHORIZED,
+            Self::Rpc(420, _) => StatusCode::TOO_MANY_REQUESTS,
+            Self::Limit => StatusCode::TOO_MANY_REQUESTS,
+            Self::Busy => StatusCode::SERVICE_UNAVAILABLE,
+            _ => StatusCode::BAD_REQUEST,
+        }
+        .into_response()
+    }
+}
+async fn ready(
+    axum::extract::State(app): axum::extract::State<Shared>,
+) -> Result<StatusCode, Error> {
+    let writable: bool = sqlx::query_scalar(
+        "SELECT NOT pg_is_in_recovery() AND current_setting('transaction_read_only')='off'",
+    )
+    .fetch_one(&app.db)
+    .await?;
+    if writable {
+        Ok(StatusCode::OK)
+    } else {
+        Err(Error::Busy)
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt().init();
+    let args: Vec<_> = env::args().skip(1).collect();
+    let db = PgPoolOptions::new()
+        .max_connections(32)
+        .acquire_timeout(Duration::from_secs(3))
+        .after_connect(|c, _| {
+            Box::pin(async move {
+                sqlx::query(
+                    "SELECT set_config('statement_timeout','5s',false),
+                 set_config('lock_timeout','2s',false),
+                 set_config('idle_in_transaction_session_timeout','10s',false)",
+                )
+                .execute(c)
+                .await?;
+                Ok(())
+            })
+        })
+        .connect(&env::var("DATABASE_URL")?)
+        .await?;
+    if args.first().is_some_and(|a| a == "migrate") {
+        sqlx::migrate!().run(&db).await?;
+        return Ok(());
+    }
+    sqlx::query(
+        "SELECT d.key_id,a.send_window FROM devices d JOIN accounts a ON a.id=d.owner_id LIMIT 0",
+    )
+    .execute(&db)
+    .await
+    .context("run tg-rs migrate first")?;
+    if let [cmd, id] = args.as_slice()
+        && (cmd == "disable" || cmd == "enable")
+    {
+        let id: i64 = id.parse()?;
+        let mut tx = db.begin().await?;
+        ensure!(
+            sqlx::query("UPDATE accounts SET enabled=$2,generation=generation+1 WHERE id=$1")
+                .bind(id)
+                .bind(cmd == "enable")
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+                == 1,
+            "unknown account"
+        );
+        sqlx::query("INSERT INTO audit(account_id,action) VALUES($1,$2)")
+            .bind(id)
+            .bind(cmd)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        return Ok(());
+    }
+    let mut secret = [0; 32];
+    hex::decode_to_slice(env::var("TG_MASTER_KEY")?, &mut secret)?;
+    ensure!(secret != [0; 32], "generate a random master key");
+    if let [cmd, name] = args.as_slice()
+        && cmd == "issue-local"
+    {
+        ensure!(
+            env::var("TG_LOCAL_ONLY").as_deref() == Ok("1"),
+            "requires TG_LOCAL_ONLY=1"
+        );
+        let result = auth::issue(&db, &secret, "local", name, name, now() + 900, 233)
+            .await
+            .map_err(|_| anyhow::anyhow!("could not issue device"))?;
+        println!("{}", serde_json::to_string(&result)?);
+        return Ok(());
+    }
+    ensure!(
+        args.is_empty() || args == ["serve"],
+        "expected migrate, serve, issue-local NAME, disable ID or enable ID"
+    );
+    let addr: std::net::SocketAddr = env::var("TG_BIND")
+        .unwrap_or_else(|_| "127.0.0.1:8080".into())
+        .parse()?;
+    let idp = if env::var("TG_LOCAL_ONLY").as_deref() == Ok("1") {
+        ensure!(addr.ip().is_loopback(), "local mode requires loopback");
+        None
+    } else {
+        Some(auth::Provider::load()?)
+    };
+    let cleanup = db.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            if sqlx::query(
+                "DELETE FROM devices WHERE key_id IN (
+                    SELECT key_id FROM devices WHERE expires_at<now()
+                    ORDER BY expires_at LIMIT 1000 FOR UPDATE SKIP LOCKED)",
+            )
+            .execute(&cleanup)
+            .await
+            .is_err()
+            {
+                tracing::warn!("device cleanup failed");
+            }
+        }
+    });
+    let app = Arc::new(App {
+        db: db.clone(),
+        files: workspace::storage()?,
+        rsa: negotiation::load()?,
+        hints: notify::Hints::start(&db).await?,
+        transfers: tokio::sync::Semaphore::new(8),
+        waiting: tokio::sync::Semaphore::new(4096),
+        secret,
+        idp,
+        slots: tokio::sync::Semaphore::new(128),
+    });
+    let router = Router::new()
+        .route("/live", get(|| async { StatusCode::OK }))
+        .route("/ready", get(ready))
+        .route("/v1/session", post(auth::login))
+        .route("/api", post(wire::handle))
+        .route("/metrics", get(metrics::metrics))
+        .route("/v1/config", get(workspace::discovery))
+        .route("/v1/dialogs", get(workspace::dialogs))
+        .route("/v1/rooms", post(workspace::create))
+        .route(
+            "/v1/chats/{peer}",
+            get(workspace::history).post(workspace::send),
+        )
+        .route("/v1/chats/{peer}/read", post(workspace::mark))
+        .route("/v1/logout", post(workspace::logout))
+        .route("/v1/files/{id}", get(workspace::download))
+        .route(
+            "/v1/files",
+            post(workspace::upload).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
+        .layer(DefaultBodyLimit::max(24576))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(12),
+        ))
+        .layer(axum::middleware::map_response(
+            |mut r: Response| async move {
+                r.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    header::HeaderValue::from_static("no-store"),
+                );
+                r
+            },
+        ))
+        .layer(axum::middleware::from_fn(metrics::record))
+        .with_state(app);
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!(%addr,"listening");
+    let mut term = signal(SignalKind::terminate())?;
+    axum::serve(listener, router)
+        .with_graceful_shutdown(async move {
+            tokio::select! {_=term.recv()=>(),_=tokio::signal::ctrl_c()=>()}
+        })
+        .await?;
+    db.close().await;
+    Ok(())
+}

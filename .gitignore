@@ -1,0 +1,10 @@
+/target/
+.env*
+!.env.example
+*.log
+.venv/
+__pycache__/
+*.session
+
+.ruff_cache/
+/dist/

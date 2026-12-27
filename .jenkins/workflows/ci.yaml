@@ -1,0 +1,73 @@
+name: tg-rs
+
+options:
+  timeout: 60
+  disableConcurrentBuilds: true
+  abortPreviousBuilds: true
+  buildsToKeep: 30
+  artifactsToKeep: 10
+
+stages:
+  checkout:
+    enabled: true
+    submodules: false
+    lfs: false
+    shallow: true
+    depth: 10
+    printCommitInfo: true
+
+  release:
+    enabled: true
+    defaultType: snapshot
+    snapshot:
+      branches: ["**"]
+      version: "0.2.0-${BRANCH_SLUG}.${BUILD_NUMBER}.${SHORT_SHA}"
+      imageTag: "${RELEASE_VERSION}"
+    formal:
+      branches: ["master"]
+      tags: ["v*"]
+      version: "${TAG_NAME}"
+      imageTag: "${RELEASE_VERSION}"
+
+  build:
+    enabled: true
+    tool: docker
+    docker:
+      context: "."
+      dockerfile: Dockerfile
+      image: tg-rs
+      tag: "${IMAGE_TAG}"
+      target: runtime
+      buildKit: true
+      push: false
+      cacheNamespace: tg-rs
+      buildArgs:
+        RUN_TESTS: "true"
+      labels:
+        org.opencontainers.image.source: "${GIT_URL}"
+        org.opencontainers.image.revision: "${GIT_COMMIT}"
+        org.opencontainers.image.version: "${RELEASE_VERSION}"
+      # The exported binary is byte-identical to the one in the tested image.
+      export:
+        - from: /usr/local/bin/tg-rs
+          to: dist/tg-rs-linux-amd64
+
+  # `cargo test --locked` runs inside the Docker builder when RUN_TESTS=true, so
+  # the tested toolchain is the shipped one. A second native runner would only
+  # test a different machine.
+  unit-test:
+    enabled: false
+
+  scan:
+    sonar:
+      enabled: false
+    trivy:
+      enabled: false
+
+  # The deployment key is only available to the separate Actions job.
+  deploy:
+    enabled: false
+  integration-test:
+    enabled: false
+  pr-gate:
+    enabled: false

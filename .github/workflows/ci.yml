@@ -1,0 +1,93 @@
+name: Build, verify and deploy tg-rs
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: bash -n deploy/tg-rs-ci-install
+      - uses: OpenProjectX/jenkins-pipelines@3a152f2fb9ca5c8d7930a90fd50b5e3980c16533
+        with:
+          plugins-file: .jenkins/plugins.txt
+          jenkinsfile: Jenkinsfile
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tg-rs-linux-amd64
+          path: dist/tg-rs-linux-amd64
+          if-no-files-found: error
+          retention-days: 3
+  tck:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      TG_BIN: dist/tg-rs-linux-amd64
+      PYTHONPATH: client:tests
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: tg-rs-linux-amd64
+          path: dist
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test shipped binary with PostgreSQL
+        run: |
+          chmod +x "$TG_BIN"
+          python -m pip install -r tests/requirements.txt
+          tests/run.sh
+          python tests/recovery.py
+          python tests/restore.py
+      - name: Build pinned TDLib and Grammers transport helpers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y gperf libssl-dev zlib1g-dev
+          tests/tck/prepare.sh
+          tests/tck/build.sh
+      - name: Interoperability, Keycloak and MinIO
+        run: python tests/tck.py
+  deploy:
+    needs: tck
+    if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
+    concurrency: tg-rs-production
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: tg-rs-linux-amd64
+          path: dist
+      - name: Check current master
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: test "$(gh api "repos/$GITHUB_REPOSITORY/commits/master" --jq .sha)" = "$GITHUB_SHA"
+      - name: Install and verify tg-rs on tg.openprojectx.org
+        env:
+          SSH_KEY: ${{ secrets.TG_RS_DEPLOY_KEY }}
+        run: |
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$SSH_KEY" > "$key"
+          unset SSH_KEY
+          binary=dist/tg-rs-linux-amd64
+          digest=$(sha256sum "$binary" | cut -d' ' -f1)
+          ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=20 \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile=deploy/known_hosts \
+            -i "$key" root@77.216.255.229 install "$GITHUB_SHA" "$digest" < "$binary"

@@ -1,0 +1,86 @@
+"""Launch a TLS test gateway and run the real Activity against three containers."""
+
+from contextlib import ExitStack
+from pathlib import Path
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
+from urllib.parse import urlsplit
+import ssl, os, subprocess, time
+from containers import services
+from e2e import node
+from tck import enroll, api, web
+
+with ExitStack() as stack:
+    env, token = stack.enter_context(services())
+    url, _ = stack.enter_context(node(**env))
+    alice = enroll(url, token("alice"))
+    bob = enroll(url, token("bob"))
+    api(
+        url,
+        "chats/" + str(alice["user_id"]),
+        bob,
+        dict(body="From the server", random_id=1),
+    )
+    cert = Path(env["SSL_CERT_FILE"])
+
+    class Gateway(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            assert self.path.startswith("/v1/")
+            r = web.request(
+                self.command,
+                url + self.path,
+                headers={
+                    k: self.headers[k]
+                    for k in ["Content-Type", "Authorization"]
+                    if k in self.headers
+                },
+                data=self.rfile.read(int(self.headers.get("Content-Length", 0))),
+                timeout=10,
+            )
+            self.send_response(r.status_code)
+            self.send_header("Content-Length", str(len(r.content)))
+            self.send_header(
+                "Content-Type", r.headers.get("Content-Type", "application/json")
+            )
+            self.end_headers()
+            self.wfile.write(r.content)
+
+        do_POST = do_GET
+
+    front = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Gateway))
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(cert, cert.with_name("key.pem"))
+    front.socket = ctx.wrap_socket(front.socket, server_side=True)
+    Thread(target=front.serve_forever, daemon=True).start()
+    stack.callback(front.shutdown)
+    for p in [front.server_port, urlsplit(env["TG_ISSUER"]).port]:
+        subprocess.run(
+            ["adb", "reverse", "--no-rebind", f"tcp:{p}", f"tcp:{p}"], check=True
+        )
+        stack.callback(subprocess.run, ["adb", "reverse", "--remove", f"tcp:{p}"])
+    pin = cert.with_name("pin")
+    proc = stack.enter_context(
+        subprocess.Popen(
+            ["tests/android/smoke.sh"],
+            env=dict(
+                os.environ,
+                TCK_ENDPOINT="https://127.0.0.1:" + str(front.server_port),
+                TCK_CERT=str(cert),
+                TCK_PIN=str(pin),
+            ),
+        )
+    )
+    for _ in range(150):
+        if pin.exists() or proc.poll() is not None:
+            break
+        time.sleep(0.5)
+    assert pin.exists(), "no device code displayed"
+    token.approve(pin.read_text())
+    assert proc.wait(timeout=90) == 0
+    assert (
+        api(url, "chats/" + str(alice["user_id"]), bob)["messages"][-1]["body"]
+        == "android-reply"
+    )

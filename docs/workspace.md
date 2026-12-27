@@ -1,0 +1,37 @@
+# Private workspace
+
+## Android
+
+The Android changes live in the sibling Telegram-Android checkout under TMessagesProj/src/main. IntroActivity offers **Start Messaging** for Telegram and **Custom server** for tg-rs. The account menus also open EnterpriseActivity. Enter only an organization-approved HTTPS origin such as `https://chat.example.org`. Verify the issuer and device code in the browser before approval. Anyone operating the selected server controls provider discovery and receives the workspace access token. Official account credentials, DC keys and the Telegram message database stay separate.
+
+Only the origin is saved. Leaving the workspace signs out through the server when reachable. Process loss or network failure may leave a session valid until expiry. The current UI polls recent history while the conversation is focused and displays the latest 100 messages. No background notifications, durable draft queue, automatic renewal or native Telegram chat synchronization are provided.
+
+Build from the sibling checkout with the Android SDK, its required NDKs, initialized submodules and Java 17. Use arm64-v8a for supported phones or x86_64 for an emulator. Copy each APK before building the next ABI. These are test-only debug artifacts. Use a dedicated test profile since the fork uses Telegram's beta package ID.
+
+```bash
+cd ../Telegram-Android
+export JAVA_HOME="$HOME/.jdks/temurin-17.0.17"
+./gradlew :TMessagesProj_App:assembleAfatDebug -Pandroid.injected.build.abi=arm64-v8a
+adb install -t TMessagesProj_App/build/intermediates/apk/afat/debug/app.apk
+```
+
+## Identity and API
+
+Use a Keycloak public client with OAuth device authorization enabled and a dedicated confidential introspection client. Map the tg.chat client scope to the API audience and include sub and preferred_username in introspection. Restrict the client and scope to approved staff. Use HTTPS on the issuer and all discovered endpoints. For this client they must share an authority. The [disposable test realm](../tests/containers.py) demonstrates the mapping. Its direct password grants, seeded users, temporary certificates and development settings are for tests only.
+
+All paths use HTTPS. Send JSON except where indicated. GET /v1/config is public and returns issuer, client_id and files. POST /v1/session takes the provider access token in the Authorization bearer header and an empty body. Use the resulting api_token as the bearer for subsequent calls. Keep tokens, enrollment responses and file contents out of logs. A 401 can mean an expired device or denied access. Use 64-bit signed integers for IDs.
+
+| Method and path | Semantics |
+|---|---|
+| GET /v1/dialogs?after=0 | Directory and rooms, 100 per page. Increment the offset by the page length while more is true. Positive peers denote employees and negative peers denote rooms. |
+| POST /v1/rooms | Send `{"title":"Engineering","members":[2,3],"broadcast":false}`. Creator included automatically. Membership is fixed at 2–500 people. Only the creator can post when broadcast is true. |
+| GET /v1/chats/{peer} | Latest 100 messages in chronological order. Use before or after with an exclusive message ID for older or newer pages. Check more. |
+| POST /v1/chats/{peer} | Send `{"body":"Hello","random_id":123}` with an optional file_id. Persist a fresh random_id for each send and reuse the exact payload on retry. |
+| POST /v1/chats/{peer}/read | Send `{"through":1}` using a local message ID from the conversation. Read markers advance monotonically. |
+| POST /v1/files?name=report.pdf | Send raw bytes, 1 byte through 8 MiB. Attach the returned file_id to a message with a nonempty caption. |
+| GET /v1/files/{id} | Binary download for the uploader, direct recipient or member of a room containing the file. |
+| POST /v1/logout | Revoke this device across replicas. |
+
+Set TG_BUCKET to enable files. Supply TG_S3_ENDPOINT (HTTPS), TG_S3_REGION (default us-east-1), TG_S3_KEY and TG_S3_SECRET. Precreate a private bucket and scope credentials to it. Configure object encryption, backups, monitoring and quotas. Upload and message submission are separate operations. Reconcile orphan objects and unattached uploads before enforcing retention. Treat downloads as untrusted. Malware scanning is outside this build.
+
+Direct text and read updates use the account journal. The companion API handles file metadata and room history. Room IDs and read markers are independent of the account pts. Clients should reconcile dialogs on reconnect and page each room separately.

@@ -1,0 +1,79 @@
+# Replace the image and provide tg-runtime before applying. Run migrations separately.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tg-rs
+spec:
+  replicas: 3
+  strategy:
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels: {app: tg-rs}
+  template:
+    metadata:
+      labels: {app: tg-rs}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 45
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels: {app: tg-rs}
+      containers:
+        - name: server
+          image: registry.example.org/tg-rs:0.2.0
+          args: ["serve"]
+          ports:
+            - {name: http, containerPort: 8080}
+          env:
+            - {name: TG_BIND, value: "0.0.0.0:8080"}
+          envFrom:
+            - secretRef: {name: tg-runtime}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
+            capabilities: {drop: ["ALL"]}
+            seccompProfile: {type: RuntimeDefault}
+          resources:
+            requests: {cpu: 250m, memory: 256Mi}
+            limits: {memory: 1Gi}
+          readinessProbe:
+            httpGet: {path: /ready, port: http}
+            timeoutSeconds: 4
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /live, port: http}
+            timeoutSeconds: 3
+            periodSeconds: 10
+          volumeMounts:
+            - {name: db-ca, mountPath: /etc/tg-db, readOnly: true}
+      volumes:
+        - name: db-ca
+          secret:
+            secretName: tg-db-ca
+            items:
+              - {key: ca.crt, path: ca.crt}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tg-rs
+spec:
+  selector: {app: tg-rs}
+  ports:
+    - {port: 8080, targetPort: http}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: tg-rs
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels: {app: tg-rs}

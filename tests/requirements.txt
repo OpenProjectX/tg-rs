@@ -1,0 +1,4 @@
+-r ../client/requirements.txt
+testcontainers==4.14.0
+requests>=2.32,<3
+beautifulsoup4>=4.13,<5
