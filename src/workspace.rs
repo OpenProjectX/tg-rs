@@ -167,7 +167,7 @@ async fn do_create(tx: &mut PgConnection, me: i64, mut r: Create) -> Result<Json
         .execute(&mut *tx)
         .await?;
 
-    Ok(Json(json!({"peer":-id})))
+    Ok(Json(json!({"peer":-id,"participants":found.len()})))
 }
 #[derive(Deserialize)]
 pub struct Page {
@@ -746,9 +746,10 @@ pub async fn work(db: &mut PgConnection, me: i64, text: &str) -> Result<String> 
                 peer: i64,
                 title: String,
                 last: i32,
+                participants: i32,
                 unread: i64,
             }
-            let items:Vec<Group>=sqlx::query_as("SELECT -r.id peer,r.title,r.last_id last,
+            let items:Vec<Group>=sqlx::query_as("SELECT -r.id peer,r.title,r.last_id last,(SELECT count(*)::int FROM members WHERE room=r.id) participants,
               (SELECT count(*) FROM posts WHERE room=r.id AND sender<>$1 AND id>coalesce(t.through_id,0)) unread
               FROM members m JOIN rooms r ON r.id=m.room LEFT JOIN receipts t ON t.peer=-r.id AND t.owner_id=m.member
               WHERE m.member=$1 AND NOT r.broadcast ORDER BY unread DESC,r.id DESC LIMIT 500")

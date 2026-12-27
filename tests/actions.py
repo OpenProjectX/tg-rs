@@ -47,6 +47,7 @@ with node() as (url, _):
     assert b.changes(cursor).new_messages[0].message == "release"
     history = b.call(f.messages.GetHistoryRequest(room,0,None,0,50,0,0,0))
     assert history.chats[0].title=="Engineering" and history.messages[0].message=="release"
+    assert not history.chats[0].default_banned_rights.send_plain
     dialogs = b.call(f.messages.GetDialogsRequest(None,0,t.InputPeerEmpty(),20,0))
     assert dialogs.dialogs[0].unread_count==1
     assert b.call(f.messages.ReadHistoryRequest(room,history.messages[0].id)).pts_count==1

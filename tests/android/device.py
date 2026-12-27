@@ -89,3 +89,6 @@ with ExitStack() as stack:
         == "android-reply"
     )
     assert [m["body"] for m in api(url, "chats/" + str(alice["user_id"]), alice)["messages"]] == ["private-note"]
+    room = next(d for d in api(url, "dialogs", bob)["dialogs"] if d["title"] == "Platform")
+    assert api(url,"chats/" + str(room["peer"]),bob)["messages"][-1]["body"] == "group-note"
+    print("PASS group delivered to second employee")

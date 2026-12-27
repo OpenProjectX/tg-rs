@@ -175,13 +175,16 @@ impl Output {
         self.vector(chats.len());
         for (id, (title, count, date)) in chats {
             self.put(0x41cbf256u32);
-            self.put(0i32);
+            self.put(1i32 << 18); // default_banned_rights is required by Android for ordinary groups.
             self.put(id);
             self.put(title.clone());
             self.put(0x37c1011cu32);
             self.put(count);
             self.put(date);
             self.put(1i32);
+            self.put(0x9f120418u32);
+            self.put((1i32 << 10) | (1 << 15) | (1 << 17)); // fixed membership, title and pins
+            self.put(0i32);
         }
         self.users(me, users);
     }
