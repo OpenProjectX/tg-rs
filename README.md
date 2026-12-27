@@ -1,6 +1,6 @@
 # tg-rs
 
-Rust server for an internal messaging pilot. The Android fork in `../Telegram-Android` keeps the official Telegram account path intact. Choose **Custom server** to enter an HTTPS origin and sign in through the enterprise provider. The native Android integration opens Telegram's original main tabs using a dedicated account and a limited [TL transport over HTTPS](docs/workspace.md). It targets direct text and Saved Messages. The companion JSON API also supports groups, channels and files. Stock Telegram clients cannot log in to tg-rs.
+Rust server for an internal messaging pilot. The Android fork in `../Telegram-Android` keeps the official Telegram account path intact. Choose **Start Messaging → Use a custom server** to enter an HTTPS origin and sign in through the enterprise provider. The native Android integration opens Telegram's original main tabs using a dedicated account and a limited [TL transport over HTTPS](docs/workspace.md). It targets direct text and Saved Messages. The companion JSON API also supports groups, channels and files. Stock Telegram clients cannot log in to tg-rs.
 
 **Status — for isolated evaluation.** This is a single-organization MVP with an independently tested wire path. It has no external security review or production load qualification. The server can read messages and PostgreSQL stores the text. There is no end-to-end encryption.
 
@@ -48,7 +48,7 @@ Local issuance requires database credentials and the master key. Keep it on a de
 
 The deployed pilot uses the [LDAPI configuration](deploy/host/ldap.env). Set TG_AUTH=ldap, TG_LDAP_REALM to a stable directory identifier, TG_LDAP_BASE_DN to the people container and TG_LDAP_URL to an encoded local Unix socket or a verified ldaps:// endpoint. Use HTTPS at the application ingress. Keep TG_LOCAL_ONLY unset. All replicas must share the directory and the same realm value.
 
-For the pilot use **Custom server** in the updated Android fork, enter `https://tg.openprojectx.org` and sign in with the username and password issued by the administrator. The CLI prompts for the password interactively.
+On the phone number screen, tap **Use a custom server**, enter `https://tg.openprojectx.org` and sign in with the username and password issued by the administrator. The CLI prompts for the password interactively.
 
 ```bash
 python3 client/chat.py --url https://tg.openprojectx.org --ldap USERNAME

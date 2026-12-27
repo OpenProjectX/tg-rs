@@ -33,13 +33,15 @@ def wait(pattern):
     raise AssertionError(labels)
 
 
-click(wait("Custom server"))
-wait("Continue")
+click(wait("Start Messaging"))
+wait("Your phone number")
+click(wait("Use a custom server"))
+wait("Custom server")
 tree = dump()
 click(tree.find(".//*[@class='android.widget.EditText']"))
 adb("shell", "input", "text", os.environ.get("TCK_ENDPOINT", "http://insecure.example"))
 adb("shell", "input", "keyevent", "4")
-click(tree.find(".//*[@text='Continue']"))
+click(wait("Continue"))
 if "TCK_PIN" not in os.environ:
     wait("Enter an HTTPS origin.*")
     print("PASS custom server rejects cleartext")
