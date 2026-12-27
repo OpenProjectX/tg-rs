@@ -111,7 +111,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     sqlx::query(
-        "SELECT d.key_id,a.send_window FROM devices d JOIN accounts a ON a.id=d.owner_id LIMIT 0",
+        "SELECT d.key_id,a.send_window,a.directory_active,t.pts FROM devices d JOIN accounts a ON a.id=d.owner_id LEFT JOIN timeline t ON t.owner_id=a.id LIMIT 0",
     )
     .execute(&db)
     .await
@@ -202,6 +202,7 @@ async fn main() -> Result<()> {
         idp,
         slots: tokio::sync::Semaphore::new(128),
     });
+    directory::start_sync(app.clone())?;
     let router = Router::new()
         .route("/live", get(|| async { StatusCode::OK }))
         .route("/ready", get(ready))

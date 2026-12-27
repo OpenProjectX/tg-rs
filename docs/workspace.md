@@ -2,11 +2,34 @@
 
 ## Android
 
-The Android changes live in the sibling Telegram-Android checkout under TMessagesProj/src/main. Choose **Start Messaging** or **Add Account**. On the phone number screen, tap **Use a custom server** for tg-rs. Enter a phone number only for Telegram. Enter only an organization-approved HTTPS origin such as `https://chat.example.org`. Verify the selected HTTPS origin before entering a work password. LDAP sign-in sends credentials directly to that server, which binds to the configured directory. On OIDC deployments verify the issuer and device code before browser approval. Official account credentials, DC keys and the Telegram message database stay separate.
+The Android fork starts at **Work server**. Enter an approved hostname such as `tg.openprojectx.org`. Check the HTTPS origin before entering credentials. LDAP credentials go to this server. Verify the issuer before approving OIDC device codes. Phone-based sign-in, personal account restoration and the official Telegram request path are disabled.
 
-The native integration uses Telegram's original main tabs, dialogs, composer and account menus. Login allocates a free account slot. A separate connection sends an allowlist of boxed TL methods to `POST /v1/rpc` with the enrolled device bearer. Each response is a TL object or rpc_error. This is a fork-specific HTTPS transport. It does not implement Telegram's general TCP transport. The server accepts the Android constructor for updates.getDifference, folder zero for messages.getDialogs and InputPeerSelf for Saved Messages. Self messages use a single journal event and never increment unread totals.
+Open **People** or tap the pencil to find colleagues by name, work handle, email or department. Tap a colleague to start a conversation. Long-press for their work profile. Select **New group**, choose colleagues and give the group a name. The paperclip lists shared files and opens Android’s document picker for sending or saving files and images up to 8 MiB.
 
-The app keeps the short-lived token in memory. The native client can cache messages locally. Sign in again after a process restart or expiry. The scope is foreground direct text, directory lookup and Saved Messages. Unsupported actions in the stock UI can return errors. Group chats, channels and file transfers are currently available through the companion JSON API only. Calls, push and complete layer compatibility are unavailable.
+The client keeps one work session in memory. Sign in again at expiry or after process death. Android can cache chats locally. A data-sync foreground service keeps the live listener active during the session. It does not provide cloud push after process death. Retryable text sends reuse their random ID with a new envelope for each attempt. The app has no persistent offline outbox. Files appear as named messages. Use the paperclip to download them. Some upstream actions are still unavailable.
+
+### Enterprise RPC
+
+The fork requests layer 237 at enrollment. It sends encrypted MTProto 2.0 envelopes to `POST /api`. The existing device endpoint provisions the key, salt and session over TLS. There is one ordered writer per device. Profiles, group management and cross-chat discovery use the following boxed TL extension.
+
+```tl
+work.request#70b9dc01 data:string = DataJSON;
+```
+
+The UTF-8 JSON string contains an `op` and its arguments. The result is a standard dataJSON object. The server derives identity from the enrolled device. Direct peers are positive. Group peers use the negative room ID. See [executable examples](../tests/actions.py).
+
+| Operation | Parameters and result |
+| --- | --- |
+| capabilities | Includes create_groups from organization_policy, keyed by issuer. The server also enforces this policy on creation. |
+| people | Optional q, department and after (last user ID). Returns 50 items and more. Department paths use slash separators. |
+| departments | Distinct visible department paths |
+| groups | Up to 500 joined groups with unread counts |
+| create | title and members (IDs). The creator joins automatically. |
+| search | q. Latest 50 matching messages in accessible conversations |
+| files | peer. Latest 100 attachments. Transfer bytes with the authenticated file endpoints. |
+| history, send, read | Use the companion API peer and room-local ID conventions below. |
+
+A separate authenticated TLS wait posts little-endian constructor `0x70b9dc02` and int32 pts to `/v1/rpc`. This returns only a cursor and wakes the MTProto difference loop. The bearer transport remains available for earlier clients. The service provides no general Telegram TCP endpoint.
 
 Build from the sibling checkout with the Android SDK, its required NDKs, initialized submodules and Java 17. Use arm64-v8a for supported phones or x86_64 for an emulator. Copy each APK before building the next ABI. These are test-only debug artifacts. Use a dedicated test profile since the fork uses Telegram's beta package ID.
 
@@ -38,4 +61,4 @@ All paths use HTTPS. Send JSON except where indicated. GET /v1/config is public 
 
 Set TG_BUCKET to enable files. Supply TG_S3_ENDPOINT (HTTPS), TG_S3_REGION (default us-east-1), TG_S3_KEY and TG_S3_SECRET. Precreate a private bucket and scope credentials to it. Configure object encryption, backups, monitoring and quotas. Upload and message submission are separate operations. Reconcile orphan objects and unattached uploads before enforcing retention. Treat downloads as untrusted. Malware scanning is outside this build.
 
-Direct text and read updates use the account journal. The companion API handles file metadata and room history. Room IDs and read markers are independent of the account pts. Clients should reconcile dialogs on reconnect and page each room separately.
+Group and direct messages share per-viewer MTProto pts. The companion API uses room-local post IDs for groups. Never use a room-local ID as an MTProto message ID. Broadcast rooms remain on the companion API.

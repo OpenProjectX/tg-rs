@@ -19,6 +19,7 @@ jobs:
         run: |
           bash -n deploy/tg-rs-ci-install
           bash -n deploy/host/install-openldap
+          bash -n deploy/host/enable-roster
           bash -n deploy/host/bootstrap
       - uses: OpenProjectX/jenkins-pipelines@3a152f2fb9ca5c8d7930a90fd50b5e3980c16533
         with:

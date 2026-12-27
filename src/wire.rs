@@ -97,7 +97,7 @@ pub async fn handle(
         let d: Device = sqlx::query_as(
         "SELECT d.nonce,d.wrapped_key,d.owner_id,d.session_id,d.salt,d.api_layer,
           d.last_request,d.last_response,d.last_seq,d.response_count
-        FROM devices d JOIN accounts a ON a.id=d.owner_id WHERE key_id=$1 AND a.enabled AND a.issuer=$2
+        FROM devices d JOIN accounts a ON a.id=d.owner_id WHERE key_id=$1 AND a.enabled AND a.directory_active AND a.issuer=$2
         AND a.generation=d.generation AND expires_at>clock_timestamp() FOR UPDATE OF d",
         )
         .bind(kid).bind(issuer).fetch_optional(&mut *tx).await?.ok_or(Error::Denied)?;

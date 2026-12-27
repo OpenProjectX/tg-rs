@@ -1,4 +1,4 @@
-//! Each login binds as the employee, then reads only that entry. No service password.
+//! Employee binds are separate from the optional read-only roster sync.
 use crate::{Error, Shared, auth, now};
 use axum::{Json, extract::State, http::HeaderMap};
 use ldap3::{LdapConnAsync, Scope, SearchEntry};
@@ -67,7 +67,7 @@ impl Directory {
                 &dn,
                 Scope::Base,
                 "(objectClass=inetOrgPerson)",
-                vec!["entryUUID", "cn"],
+                vec!["entryUUID", "cn", "employeeType"],
             )
             .await
             .map_err(|_| Error::Busy)?
@@ -76,6 +76,12 @@ impl Directory {
         let _ = ldap.unbind().await;
         let [row] = rows.try_into().map_err(|_: Vec<_>| Error::Denied)?;
         let attrs = SearchEntry::construct(row).attrs;
+        if attrs
+            .get("employeeType")
+            .is_some_and(|v| v.iter().any(|s| s.eq_ignore_ascii_case("disabled")))
+        {
+            return Err(Error::Denied);
+        }
         let [uuid] = attrs.get("entryUUID").ok_or(Error::Denied)?.as_slice() else {
             return Err(Error::Denied);
         };
@@ -153,4 +159,150 @@ fn only_simple_usernames_are_accepted() {
     ] {
         assert!(!valid_uid(uid));
     }
+}
+
+pub fn start_sync(app: Shared) -> anyhow::Result<()> {
+    let Ok(raw) = env::var("TG_LDAP_SYNC_SECONDS") else {
+        return Ok(());
+    };
+    let seconds: u64 = raw.parse()?;
+    anyhow::ensure!(
+        (5..=86400).contains(&seconds),
+        "invalid directory sync interval"
+    );
+    let auth::Backend::Ldap(directory) = &app.idp else {
+        anyhow::bail!("LDAP sync requires LDAP login")
+    };
+    let reader = match env::var("TG_LDAP_READER_DN") {
+        Ok(dn) => {
+            let pass = env::var("TG_LDAP_READER_PASSWORD")?;
+            anyhow::ensure!(
+                !dn.trim().is_empty() && !pass.is_empty(),
+                "missing LDAP reader credentials"
+            );
+            Some((dn, pass))
+        }
+        Err(_) => {
+            anyhow::ensure!(
+                directory.endpoint.starts_with("ldapi://"),
+                "LDAPS requires a directory reader"
+            );
+            None
+        }
+    };
+    tokio::spawn(async move {
+        loop {
+            if !matches!(
+                timeout(Duration::from_secs(60), reconcile(&app, reader.as_ref())).await,
+                Ok(Ok(()))
+            ) {
+                tracing::warn!("directory refresh failed, retaining previous roster");
+            }
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+        }
+    });
+    Ok(())
+}
+
+async fn reconcile(app: &Shared, reader: Option<&(String, String)>) -> anyhow::Result<()> {
+    use ldap3::adapters::{Adapter, EntriesOnly, PagedResults};
+    let auth::Backend::Ldap(d) = &app.idp else {
+        unreachable!()
+    };
+    let mut tx = app.db.begin().await?;
+    if !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))")
+        .bind(&d.issuer)
+        .fetch_one(&mut *tx)
+        .await?
+    {
+        return Ok(());
+    }
+    let (conn, mut ldap) = LdapConnAsync::new(&d.endpoint).await?;
+    ldap3::drive!(conn);
+    match reader {
+        Some((dn, pass)) => ldap.simple_bind(dn, pass).await?,
+        None => ldap.sasl_external_bind().await?,
+    }
+    .success()?;
+    let adapters: Vec<Box<dyn Adapter<_, _>>> = vec![
+        Box::new(EntriesOnly::new()),
+        Box::new(PagedResults::new(400)),
+    ];
+    let mut rows = ldap
+        .streaming_search_with(
+            adapters,
+            &d.base,
+            Scope::OneLevel,
+            "(objectClass=inetOrgPerson)",
+            vec![
+                "entryUUID",
+                "uid",
+                "cn",
+                "mail",
+                "ou",
+                "title",
+                "employeeType",
+            ],
+        )
+        .await?;
+    sqlx::query("CREATE TEMP TABLE roster(subject text PRIMARY KEY,handle text,name text,email text,dept text,title text,active boolean) ON COMMIT DROP").execute(&mut *tx).await?;
+    let mut count = 0;
+    while let Some(row) = rows.next().await? {
+        let attrs = SearchEntry::construct(row).attrs;
+        let get = |key: &str| {
+            attrs
+                .get(key)
+                .and_then(|v| v.first())
+                .map(String::as_str)
+                .unwrap_or("")
+        };
+        let fields = [
+            get("entryUUID"),
+            get("uid"),
+            get("cn"),
+            get("mail"),
+            get("ou"),
+            get("title"),
+        ];
+        anyhow::ensure!(
+            !fields[0].is_empty()
+                && valid_uid(fields[1])
+                && !fields[2].trim().is_empty()
+                && fields
+                    .iter()
+                    .all(|s| s.len() <= 256 && !s.chars().any(char::is_control))
+        );
+        let active = !attrs
+            .get("employeeType")
+            .is_some_and(|v| v.iter().any(|s| s.eq_ignore_ascii_case("disabled")));
+        sqlx::query("INSERT INTO roster VALUES($1,$2,$3,$4,$5,$6,$7)")
+            .bind(fields[0])
+            .bind(fields[1])
+            .bind(fields[2])
+            .bind(fields[3])
+            .bind(fields[4])
+            .bind(fields[5])
+            .bind(active)
+            .execute(&mut *tx)
+            .await?;
+        count += 1;
+    }
+    rows.finish().await.success()?;
+    ldap.unbind().await?;
+    // An ACL error can produce a successful but empty search. Fail closed on the import.
+    anyhow::ensure!(count > 0, "empty directory");
+    sqlx::query("INSERT INTO accounts(issuer,subject,handle,display_name,work_email,department,job_title,directory_active)
+        SELECT $1,subject,handle,name,email,dept,title,active FROM roster ORDER BY subject
+        ON CONFLICT(issuer,subject) DO UPDATE SET
+        handle=excluded.handle,display_name=excluded.display_name,work_email=excluded.work_email,
+        department=excluded.department,job_title=excluded.job_title,directory_active=excluded.directory_active,
+        generation=accounts.generation+(accounts.directory_active AND NOT excluded.directory_active)::int
+        WHERE (accounts.handle,accounts.display_name,accounts.work_email,accounts.department,accounts.job_title,accounts.directory_active)
+        IS DISTINCT FROM (excluded.handle,excluded.display_name,excluded.work_email,excluded.department,excluded.job_title,excluded.directory_active)")
+        .bind(&d.issuer).execute(&mut *tx).await?;
+    sqlx::query("UPDATE accounts a SET directory_active=false,generation=generation+1
+        WHERE issuer=$1 AND directory_active AND NOT EXISTS(SELECT 1 FROM roster r WHERE r.subject=a.subject)")
+        .bind(&d.issuer).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
 }

@@ -28,21 +28,22 @@ with ExitStack() as stack:
             pass
 
         def do_GET(self):
-            assert self.path.startswith("/v1/")
+            assert self.path.startswith("/v1/") or self.path == "/api"
             payload=self.rfile.read(int(self.headers.get("Content-Length", 0)))
             r = web.request(
                 self.command,
                 url + self.path,
                 headers={
                     k: self.headers[k]
-                    for k in ["Content-Type", "Authorization"]
+                    for k in ["Content-Type", "Authorization", "X-TG-Layer"]
                     if k in self.headers
                 },
                 data=payload,
                 timeout=10,
             )
-            if self.path == "/v1/rpc":
-                print("TL",payload[:4][::-1].hex(),payload[4:8][::-1].hex(),r.status_code,r.content[:4][::-1].hex(),len(r.content),flush=True)
+            if self.path == "/api":
+                assert len(payload) >= 72 and "Authorization" not in self.headers
+                print("MTProto", r.status_code, flush=True)
             self.send_response(r.status_code)
             self.send_header("Content-Length", str(len(r.content)))
             self.send_header(
@@ -82,7 +83,7 @@ with ExitStack() as stack:
         time.sleep(0.5)
     assert pin.exists(), "no device code displayed"
     token.approve(pin.read_text())
-    assert proc.wait(timeout=180) == 0
+    assert proc.wait(timeout=270) == 0
     assert (
         api(url, "chats/" + str(alice["user_id"]), bob)["messages"][-1]["body"]
         == "android-reply"

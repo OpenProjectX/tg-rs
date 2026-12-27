@@ -127,6 +127,7 @@ def main():
     record = f"dn: {dn}\nchangetype: modify\nreplace: userPassword\n"
     if args.action == "passwd":
         record += attr("userPassword", digest(password))
+    record += "-\nreplace: employeeType\n" + ("employeeType: disabled\n" if args.action == "lock" else "")
     subprocess.run(["ldapmodify", *BIND], input=record, text=True, check=True)
     revoke(dn)
 

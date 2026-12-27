@@ -38,3 +38,11 @@ GitHub-hosted runners execute the pinned OpenProjectX/jenkins-pipelines composit
 The bootstrap script assumes a fresh Ubuntu 26.04 host with no existing slapd installation. Install PostgreSQL, nginx, curl, Certbot, Python 3 and OpenSSL, obtain the certificate for the hostname and disable the default nginx site. Stage this directory, deploy/grants.sql, deploy/tg-rs.service, deploy/tg-rs-ci-install, the trusted binary named tg-rs, the [private R2 settings](../r2/README.md) as r2.env and the deployment public key named tg-rs-ci.pub in /root/tg-rs-bootstrap. Run bootstrap with the expected binary SHA-256 as its only argument. It sets up the local directory, PostgreSQL roles, runtime and nginx. Keep the directory service and file configuration in sync with CI verification.
 
 See the [operations runbook](../../docs/operations.md).
+
+## Directory synchronization
+
+For this pilot, install the updated slapd.conf and tg-staff, verify with slaptest and reload slapd. Run enable-roster once as root after applying migrations and grants. It provisions a restricted reader outside the employee subtree and writes the bind secret only to the root-owned environment file. Restart tg-rs. The bootstrap script runs this step for new installs.
+
+For other directories configure TG_LDAP_SYNC_SECONDS (5–86400), TG_LDAP_READER_DN and TG_LDAP_READER_PASSWORD. Use a read-only service identity. LDAPI can alternatively use SASL EXTERNAL with an appropriate local ACL. The employee base must contain direct inetOrgPerson children with uid, cn and entryUUID. Optional mail, ou (slash-delimited path), and title appear in People. The employeeType value disabled marks a suspended employee. LDAP removal or suspension invalidates sessions on successful reconciliation. The separate administrator enabled flag always takes precedence. A failed or completely empty search preserves the previous snapshot. Lock or administratively disable the last employee before removing the final directory entry.
+
+The organization_policy table controls group creation per issuer. Only the operator should change this table. The default permits all active employees to create groups.

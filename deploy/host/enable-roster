@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Run once as root after installing the roster ACL and the SQL migrations.
+set -euo pipefail
+umask 077
+settings=/etc/tg-rs/server.env
+reader='cn=roster,dc=tg,dc=openprojectx,dc=org'
+test -s "$settings"
+if grep -q '^TG_LDAP_READER_DN=' "$settings"; then exit 0; fi
+pending=$(mktemp /etc/tg-rs/.roster.XXXXXX)
+trap 'rm -f "$pending"' EXIT
+cat "$settings" >"$pending"
+password=$(openssl rand -hex 32)
+hash=$(printf %s "$password" | slappasswd -h '{ARGON2}' -o module-load=argon2 -T /dev/stdin)
+printf '\nTG_LDAP_SYNC_SECONDS=60\nTG_LDAP_READER_DN=%s\nTG_LDAP_READER_PASSWORD=%s\n' "$reader" "$password" >>"$pending"
+ldapadd -Q -Y EXTERNAL -H ldapi:/// <<LDIF
+dn: $reader
+objectClass: organizationalRole
+objectClass: simpleSecurityObject
+cn: roster
+userPassword: $hash
+LDIF
+mv "$pending" "$settings"

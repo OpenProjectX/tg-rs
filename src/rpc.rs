@@ -17,8 +17,13 @@ impl Output {
         self.put(len as i32);
     }
     fn peer(&mut self, id: i64) {
-        self.put(t::PeerUser::CONSTRUCTOR_ID);
-        self.put(id);
+        if id < 0 {
+            self.put(0x36c6019au32);
+            self.put(-id)
+        } else {
+            self.put(t::PeerUser::CONSTRUCTOR_ID);
+            self.put(id);
+        }
     }
     fn users(&mut self, me: i64, users: BTreeMap<i64, String>) {
         self.vector(users.len());
@@ -44,6 +49,7 @@ impl Output {
             me,
             rows,
             &[],
+            &[],
             if difference {
                 Page::Changes
             } else {
@@ -51,27 +57,95 @@ impl Output {
             },
         );
     }
-    fn page(&mut self, me: i64, rows: &[Message], receipts: &[Receipt], page: Page) {
+    fn message(&mut self, me: i64, row: &Message) {
+        let reactions = row.mine.is_some() || !row.theirs.is_empty();
+        self.put(t::Message::CONSTRUCTOR_ID);
+        self.put(
+            256 | ((row.sender == me) as i32) << 1
+                | (row.reply.is_some() as i32) << 3
+                | (row.edited.is_some() as i32) << 15
+                | (reactions as i32) << 20,
+        );
+        self.put(0i32);
+        self.put(row.pts);
+        self.peer(row.sender);
+        self.peer(row.recipient);
+        if let Some(id) = row.reply {
+            self.put(0xddb5ab75u32);
+            self.put(16i32);
+            self.put(id);
+        }
+        self.put(row.sent_at);
+        self.put(row.body.clone());
+        if let Some(date) = row.edited {
+            self.put(date);
+        }
+        if reactions {
+            self.put(0x0a339f0bu32);
+            self.put(0i32);
+            let mut counts = BTreeMap::new();
+            for emoji in row.mine.iter().chain(row.theirs.iter()) {
+                *counts.entry(emoji).or_insert(0i32) += 1;
+            }
+            self.vector(counts.len());
+            for (emoji, count) in counts {
+                self.put(0xa3d1cb80u32);
+                let chosen = Some(emoji) == row.mine.as_ref();
+                self.put(chosen as i32);
+                if chosen {
+                    self.put(0i32);
+                }
+                self.put(0x1b2286b8u32);
+                self.put(emoji.clone());
+                self.put(count);
+            }
+        }
+    }
+    fn update(&mut self, me: i64, row: &Message) {
+        self.put(0xe40370a3u32);
+        self.message(me, row);
+        self.put(row.change_pts.expect("journal pts"));
+        self.put(1i32);
+    }
+    fn page(
+        &mut self,
+        me: i64,
+        rows: &[Message],
+        receipts: &[Receipt],
+        changes: &[Message],
+        page: Page,
+    ) {
         self.vector(rows.len());
         let mut users = BTreeMap::new();
+        let mut chats = BTreeMap::new();
         for row in rows {
-            self.put(t::Message::CONSTRUCTOR_ID);
-            self.put(256 | if row.sender == me { 2 } else { 0 });
-            self.put(0i32);
-            self.put(row.pts);
-            self.peer(row.sender);
-            self.peer(row.recipient);
-            self.put(row.sent_at);
-            self.put(row.body.clone());
-            users.insert(row.peer, row.display_name.clone());
+            self.message(me, row);
+            if let Some(title) = &row.title {
+                chats.insert(-row.peer, (title, row.participants, row.sent_at));
+                users.insert(row.sender, row.display_name.clone());
+            } else {
+                users.insert(
+                    if row.peer < 0 { row.sender } else { row.peer },
+                    row.display_name.clone(),
+                );
+            }
         }
         match page {
             Page::History => self.vector(0),
             Page::Dialogs => {}
             Page::Changes => {
                 self.vector(0);
-                self.vector(receipts.len());
+                self.vector(receipts.len() + changes.len());
+                let mut changes = changes.iter().peekable();
                 for r in receipts {
+                    while changes.peek().is_some_and(|c| c.change_pts < Some(r.pts)) {
+                        let row = changes.next().unwrap();
+                        self.update(me, row);
+                        users.insert(
+                            if row.peer < 0 { row.sender } else { row.peer },
+                            row.display_name.clone(),
+                        );
+                    }
                     if r.outgoing {
                         self.put(0x2f2f21bfu32)
                     } else {
@@ -85,11 +159,30 @@ impl Output {
                     }
                     self.put(r.pts);
                     self.put(1i32);
-                    users.insert(r.peer, r.display_name.clone());
+                    if r.peer > 0 {
+                        users.insert(r.peer, r.display_name.clone());
+                    }
+                }
+                for row in changes {
+                    self.update(me, row);
+                    users.insert(
+                        if row.peer < 0 { row.sender } else { row.peer },
+                        row.display_name.clone(),
+                    );
                 }
             }
         }
-        self.vector(0); // chats
+        self.vector(chats.len());
+        for (id, (title, count, date)) in chats {
+            self.put(0x41cbf256u32);
+            self.put(0i32);
+            self.put(id);
+            self.put(title.clone());
+            self.put(0x37c1011cu32);
+            self.put(count);
+            self.put(date);
+            self.put(1i32);
+        }
         self.users(me, users);
     }
 }
@@ -132,11 +225,13 @@ fn peer_size(constructor: u32) -> Result<usize> {
     match constructor {
         t::InputPeerSelf::CONSTRUCTOR_ID => Ok(4),
         t::InputPeerUser::CONSTRUCTOR_ID => Ok(20),
+        0x35a95cb9 => Ok(12),
         _ => Err(Error::Bad),
     }
 }
 fn peer(p: tl::enums::InputPeer, me: i64) -> Result<i64> {
     match p {
+        tl::enums::InputPeer::Chat(c) if c.chat_id > 0 => Ok(-c.chat_id),
         tl::enums::InputPeer::PeerSelf => Ok(me),
         tl::enums::InputPeer::User(u) if u.user_id > 0 && u.access_hash == 0 => Ok(u.user_id),
         _ => Err(Error::Rpc(400, "PEER_ID_INVALID")),
@@ -157,7 +252,7 @@ struct Receipt {
     through_id: i32,
     unread: i32,
 }
-#[derive(sqlx::FromRow)]
+#[derive(sqlx::FromRow, Default)]
 struct Message {
     pts: i32,
     peer: i64,
@@ -165,11 +260,16 @@ struct Message {
     recipient: i64,
     sent_at: i32,
     body: String,
+    reply: Option<i32>,
+    edited: Option<i32>,
+    mine: Option<String>,
+    theirs: Vec<String>,
+    change_pts: Option<i32>,
+    title: Option<String>,
+    participants: i32,
     display_name: String,
 }
-const READ: &str = "SELECT i.pts,i.peer,m.sender,m.recipient,m.sent_at,m.body,a.display_name
- FROM inbox i JOIN messages m USING(sender,random_id) JOIN accounts a ON i.peer=a.id
- WHERE i.owner_id=$1";
+const READ: &str = "SELECT i.*,NULL::integer change_pts FROM timeline i WHERE i.owner_id=$1";
 
 pub fn cursor(data: &[u8]) -> Option<i32> {
     if word(data, 0).ok()? != f::updates::GetDifference::CONSTRUCTOR_ID {
@@ -213,7 +313,8 @@ async fn unread_at(db: &mut PgConnection, me: i64, pts: i32) -> Result<i32> {
         "WITH markers AS (
  SELECT peer,max(through_id) AS last_read FROM read_updates
  WHERE owner_id=$1 AND NOT outgoing AND pts<=$2 GROUP BY peer)
- SELECT count(*)::integer FROM inbox i LEFT JOIN markers m USING(peer)
+ SELECT ((SELECT count(*) FROM timeline g WHERE owner_id=$1 AND peer<0 AND sender<>$1 AND pts<=$2
+ AND pts>coalesce((SELECT max(through_id) FROM group_reads WHERE owner_id=$1 AND room=-g.peer AND pts<=$2),0)) + count(*))::integer FROM inbox i LEFT JOIN markers m USING(peer)
  WHERE i.owner_id=$1 AND i.sender<>$1 AND i.sender=i.peer AND i.pts<= $2 AND i.pts>coalesce(m.last_read,0)",
     )
     .bind(me)
@@ -231,10 +332,11 @@ async fn dialog_rows(
     out.vector(rows.len());
     let peers: Vec<i64> = rows.iter().map(|r| r.peer).collect();
     let states:Vec<(i32,i32,i32)>=sqlx::query_as(
-               "SELECT coalesce(r.through_id,0),
+               "SELECT CASE WHEN p.id<0 THEN coalesce((SELECT pts FROM group_delivery WHERE owner_id=$1 AND room=-p.id AND post_id=r.through_id),0) ELSE coalesce(r.through_id,0) END,
                  coalesce((SELECT i.pts FROM inbox i JOIN inbox other USING(sender,random_id)
                      WHERE other.owner_id=p.id AND other.pts=o.through_id AND i.owner_id=$1),0),
-                 (SELECT count(*)::int FROM inbox i WHERE i.owner_id=$1 AND i.peer=p.id AND i.sender<>$1 AND i.sender=p.id AND i.pts>coalesce(r.through_id,0))
+                 CASE WHEN p.id<0 THEN (SELECT count(*)::int FROM posts WHERE room=-p.id AND sender<>$1 AND id>coalesce(r.through_id,0))
+                 ELSE (SELECT count(*)::int FROM inbox i WHERE i.owner_id=$1 AND i.peer=p.id AND i.sender<>$1 AND i.sender=p.id AND i.pts>coalesce(r.through_id,0)) END
                 FROM unnest($2::bigint[]) WITH ORDINALITY p(id,n)
                 LEFT JOIN receipts r ON r.owner_id=$1 AND r.peer=p.id
                 LEFT JOIN receipts o ON o.owner_id=p.id AND o.peer=$1 ORDER BY p.n")
@@ -249,13 +351,13 @@ async fn dialog_rows(
         out.put(0x99622c0cu32);
         out.put(0i32);
     }
-    out.page(me, rows, &[], Page::Dialogs);
+    out.page(me, rows, &[], &[], Page::Dialogs);
     Ok(())
 }
 
 async fn empty_peer(out: &mut Output, db: &mut PgConnection, me: i64, id: i64) -> Result<()> {
     let name: String = sqlx::query_scalar(
-        "SELECT display_name FROM accounts WHERE id=$2 AND enabled
+        "SELECT display_name FROM accounts WHERE id=$2 AND enabled AND directory_active
         AND issuer=(SELECT issuer FROM accounts WHERE id=$1)",
     )
     .bind(me)
@@ -308,6 +410,20 @@ pub async fn dispatch(
         data
     };
     match word(data, 0)? {
+        0x70b9dc01 => {
+            let (text, end) = read_text(data, 4)?;
+            if end != data.len() {
+                return Err(Error::Bad);
+            }
+            let result = crate::workspace::work(db, me, &text)
+                .await
+                .map_err(|e| match e {
+                    Error::Denied => Error::Rpc(403, "ACCESS_DENIED"),
+                    other => other,
+                })?;
+            out.put(0x7d748d04u32);
+            out.put(result);
+        }
         f::help::GetConfig::CONSTRUCTOR_ID if data.len() == 4 => {
             // This private deployment has one logical DC. Keep the enrolled
             // endpoint, with no public Telegram addresses or DNS fallbacks.
@@ -385,7 +501,7 @@ pub async fn dispatch(
         f::contacts::GetContacts::CONSTRUCTOR_ID => {
             let _: f::contacts::GetContacts = parse(data)?;
             let entries:Vec<(i64,String)>=sqlx::query_as("SELECT id,display_name FROM accounts
-                  WHERE issuer=(SELECT issuer FROM accounts WHERE id=$1) AND enabled AND id<>$1 ORDER BY id LIMIT 1000")
+                  WHERE issuer=(SELECT issuer FROM accounts WHERE id=$1) AND enabled AND directory_active AND id<>$1 ORDER BY id LIMIT 1000")
                    .bind(me).fetch_all(db).await?;
             out.put(t::contacts::Contacts::CONSTRUCTOR_ID);
             out.vector(entries.len());
@@ -411,6 +527,15 @@ pub async fn dispatch(
                 out.put(t::messages::AffectedMessages::CONSTRUCTOR_ID);
                 out.put(pts);
                 out.put(0i32);
+                return Ok(out.0);
+            }
+            if to < 0 {
+                let post:i32=sqlx::query_scalar("SELECT post_id FROM group_delivery WHERE owner_id=$1 AND room=-($2::bigint) AND ($3=0 OR pts<=$3) ORDER BY pts DESC LIMIT 1")
+                .bind(me).bind(to).bind(req.max_id).fetch_optional(&mut *db).await?.ok_or(Error::Bad)?;
+                let (pts, count) = crate::workspace::read(db, me, to, post).await?;
+                out.put(t::messages::AffectedMessages::CONSTRUCTOR_ID);
+                out.put(pts);
+                out.put(count);
                 return Ok(out.0);
             }
             let through: Option<i32> = sqlx::query_scalar(
@@ -486,7 +611,7 @@ pub async fn dispatch(
             if flags & !3 != 0
                 || !matches!(
                     word(data, offset)?,
-                    0x7f3b18ea | 0xdde8a54c | t::InputPeerSelf::CONSTRUCTOR_ID
+                    0x35a95cb9 | 0x7f3b18ea | 0xdde8a54c | t::InputPeerSelf::CONSTRUCTOR_ID
                 )
             {
                 return Err(Error::Bad);
@@ -507,8 +632,8 @@ pub async fn dispatch(
                 return Err(Error::Bad);
             }
             let rows: Vec<Message> = sqlx::query_as(&format!(
-                "{READ} AND i.pts=(SELECT max(pts) FROM inbox WHERE owner_id=$1 AND peer=i.peer)
-                AND ($2=0 OR i.pts<$2) AND ($3=0 OR m.sent_at<=$3) ORDER BY i.pts DESC LIMIT $4"
+                "{READ} AND i.pts=(SELECT max(pts) FROM timeline WHERE owner_id=$1 AND peer=i.peer)
+                AND ($2=0 OR i.pts<$2) AND ($3=0 OR i.sent_at<=$3) ORDER BY i.pts DESC LIMIT $4"
             ))
             .bind(me)
             .bind(req.offset_id)
@@ -528,14 +653,60 @@ pub async fn dispatch(
             }
             dialog_rows(&mut out, db, me, &rows).await?;
         }
-        f::messages::SendMessage::CONSTRUCTOR_ID => {
-            if word(data, 4)? & !0xe2 != 0 {
+        0xb106e66c | 0xd30d78d4 => return mutate(db, me, data).await,
+        0x29ee847a => {
+            if word(data, 4)? != 0 {
                 return Err(Error::Bad);
             }
-            string_bound(data, 8 + peer_size(word(data, 8)?)?)?;
+            let off = 8 + peer_size(word(data, 8)?)?;
+            let (_, next) = read_text(data, off)?;
+            if word(data, next)? != 0x57e2f66c {
+                return Err(Error::Bad);
+            }
+            let req: f::messages::Search = parse(data)?;
+            let to = peer(req.peer, me)?;
+            if req.q.contains('\0') || req.q.len() > 512 || req.limit <= 0 {
+                return Err(Error::Bad);
+            }
+            let rows = sqlx::query_as::<_, Message>(&format!(
+                "{READ} AND i.peer=$2 AND strpos(lower(i.body),lower($3))>0
+                AND ($4=0 OR i.pts<$4) AND ($5=0 OR i.sent_at>=$5) AND ($6=0 OR i.sent_at<=$6)
+                ORDER BY i.pts DESC LIMIT $7"
+            ))
+            .bind(me)
+            .bind(to)
+            .bind(req.q)
+            .bind(req.offset_id)
+            .bind(req.min_date)
+            .bind(req.max_date)
+            .bind(req.limit.min(100))
+            .fetch_all(db)
+            .await?;
+            out.put(t::messages::Messages::CONSTRUCTOR_ID);
+            out.messages(me, &rows, false);
+        }
+        f::messages::SendMessage::CONSTRUCTOR_ID => {
+            if word(data, 4)? & !0xe3 != 0 {
+                return Err(Error::Bad);
+            }
+            let mut offset = 8 + peer_size(word(data, 8)?)?;
+            let reply = if word(data, 4)? & 1 != 0 {
+                if word(data, offset)? != 0x75c1ad70 || word(data, offset + 4)? != 0 {
+                    return Err(Error::Bad);
+                }
+                offset += 12;
+                Some(word(data, offset - 4)? as i32)
+            } else {
+                None
+            };
+            string_bound(data, offset)?;
             let req: f::messages::SendMessage = parse(data)?;
             let to = peer(req.peer, me)?;
-            let (pts, date) = send(db, me, to, req.random_id, &req.message, None).await?;
+            let (pts, date) = if to < 0 {
+                crate::workspace::group_send(db, me, to, req.random_id, req.message, reply).await?
+            } else {
+                send(db, me, to, req.random_id, &req.message, None, reply).await?
+            };
             out.put(t::UpdateShortSentMessage::CONSTRUCTOR_ID);
             out.put(2i32);
             out.put(pts);
@@ -564,7 +735,7 @@ pub async fn dispatch(
                 .unwrap_or(i32::MAX);
             let rows = sqlx::query_as::<_, Message>(&format!(
                 "{READ} AND i.peer=$2 AND i.pts<$3 AND i.pts>$4
-                 AND ($5=0 OR m.sent_at<$5) ORDER BY i.pts DESC LIMIT $6"
+                 AND ($5=0 OR i.sent_at<$5) ORDER BY i.pts DESC LIMIT $6"
             ))
             .bind(me)
             .bind(to)
@@ -620,7 +791,9 @@ pub async fn dispatch(
                 let receipts:Vec<Receipt>=sqlx::query_as(
                     "SELECT r.peer,a.display_name,r.pts,r.outgoing,r.through_id,
                      (SELECT count(*)::int FROM inbox i WHERE i.owner_id=$1 AND i.peer=r.peer AND i.sender<>$1 AND i.sender=r.peer AND i.pts>r.through_id AND i.pts<=r.pts) unread
-                     FROM read_updates r JOIN accounts a ON r.peer=a.id WHERE r.owner_id=$1 AND r.pts>$2 AND r.pts<=$3 ORDER BY r.pts")
+                     FROM read_updates r JOIN accounts a ON r.peer=a.id WHERE r.owner_id=$1 AND r.pts>$2 AND r.pts<=$3 UNION ALL
+                     SELECT -g.room,rm.title,g.pts,false,g.through_id,(SELECT count(*)::int FROM timeline WHERE owner_id=$1 AND peer=-g.room AND sender<>$1 AND pts>g.through_id AND pts<=g.pts)
+                     FROM group_reads g JOIN rooms rm ON rm.id=g.room WHERE g.owner_id=$1 AND g.pts>$2 AND g.pts<=$3 ORDER BY 3")
                     .bind(me).bind(req.pts).bind(end).fetch_all(&mut *db).await?;
                 let more = end < head;
                 // Layer 233 removed the optional topics flag from Difference.
@@ -634,7 +807,8 @@ pub async fn dispatch(
                     });
                     out.put(0i32);
                 }
-                out.page(me, &rows, &receipts, Page::Changes);
+                let changes = changed(db, me, req.pts, end).await?;
+                out.page(me, &rows, &receipts, &changes, Page::Changes);
                 out.state(end, unread_at(db, me, end).await?);
             }
         }
@@ -648,9 +822,9 @@ pub async fn dispatch(
                 return Err(Error::Bad);
             }
             let users: Vec<(i64, String)> = sqlx::query_as(
-                "SELECT id,display_name FROM accounts WHERE enabled
+                "SELECT id,display_name FROM accounts WHERE enabled AND directory_active
                  AND issuer=(SELECT issuer FROM accounts WHERE id=$1)
-                 AND id<>$1 AND strpos(lower(display_name),lower($2))>0 ORDER BY id LIMIT $3",
+                 AND id<>$1 AND strpos(lower(display_name||chr(10)||handle||chr(10)||work_email||chr(10)||department),lower($2))>0 ORDER BY lower(handle)=lower($2) DESC,id LIMIT $3",
             )
             .bind(me)
             .bind(req.q)
@@ -691,13 +865,14 @@ pub async fn send(
     random: i64,
     text: &str,
     file: Option<&str>,
+    reply: Option<i32>,
 ) -> Result<(i32, i32)> {
     if text.trim().is_empty() || text.contains('\0') || text.chars().count() > 4096 {
         return Err(Error::Bad);
     }
     // Canonical locking also serializes simultaneous retries from different devices.
     let members: Vec<(i64,)> = sqlx::query_as(
-        "SELECT id FROM accounts WHERE id IN ($1,$2) AND enabled AND issuer=(SELECT issuer FROM accounts WHERE id=$1) ORDER BY id FOR UPDATE",
+        "SELECT id FROM accounts WHERE id IN ($1,$2) AND enabled AND directory_active AND issuer=(SELECT issuer FROM accounts WHERE id=$1) ORDER BY id FOR UPDATE",
     )
     .bind(me)
     .bind(to)
@@ -706,22 +881,47 @@ pub async fn send(
     if members.len() != 1 + usize::from(to != me) {
         return Err(Error::Rpc(400, "PEER_ID_INVALID"));
     }
-    let old: Option<(i32, i32, i64, String,Option<String>)> = sqlx::query_as(
-        "SELECT i.pts,m.sent_at,m.recipient,m.body,m.file_id FROM inbox i JOIN messages m USING(sender,random_id)
+    let target: Option<(i64, i64)> = if let Some(id) = reply {
+        Some(
+            sqlx::query_as(
+                "SELECT sender,random_id FROM inbox WHERE owner_id=$1 AND peer=$2 AND pts=$3",
+            )
+            .bind(me)
+            .bind(to)
+            .bind(id)
+            .fetch_optional(&mut *db)
+            .await?
+            .ok_or(Error::Bad)?,
+        )
+    } else {
+        None
+    };
+    type Previous = (
+        i32,
+        i32,
+        i64,
+        String,
+        Option<String>,
+        Option<i64>,
+        Option<i64>,
+    );
+    let old: Option<Previous> = sqlx::query_as(
+        "SELECT i.pts,m.sent_at,m.recipient,coalesce(m.original_body,m.body),m.file_id,m.reply_sender,m.reply_random FROM inbox i JOIN messages m USING(sender,random_id)
          WHERE i.owner_id=$1 AND i.sender=$1 AND i.random_id=$2",
     )
         .bind(me).bind(random).fetch_optional(&mut *db).await?;
-    if let Some((pts, date, recipient, body, attachment)) = old {
-        if to != recipient || text != body || attachment.as_deref() != file {
+    if let Some((pts, date, recipient, body, attachment, rs, rr)) = old {
+        if target != rs.zip(rr) || to != recipient || text != body || attachment.as_deref() != file
+        {
             return Err(Error::Rpc(400, "RANDOM_ID_DUPLICATE"));
         }
         return Ok((pts, date));
     }
     quota(db, me).await?;
     let date: i32 = sqlx::query_scalar(
-        "INSERT INTO messages(sender,recipient,random_id,body,file_id) VALUES($1,$2,$3,$4,$5) RETURNING sent_at",
+        "INSERT INTO messages(sender,recipient,random_id,body,file_id,reply_sender,reply_random) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING sent_at",
     )
-        .bind(me).bind(to).bind(random).bind(text).bind(file).fetch_one(&mut *db).await?;
+        .bind(me).bind(to).bind(random).bind(text).bind(file).bind(target.map(|t|t.0)).bind(target.map(|t|t.1)).fetch_one(&mut *db).await?;
     let pts: i32 = sqlx::query_scalar(
         "WITH advanced AS (
         UPDATE accounts SET pts=pts+1 WHERE id IN ($1,$2) RETURNING id,pts
@@ -752,6 +952,159 @@ pub async fn quota(db: &mut PgConnection, me: i64) -> Result<()> {
     }
     Ok(())
 }
+fn read_text(data: &[u8], off: usize) -> Result<(String, usize)> {
+    string_bound(data, off)?;
+    let value = String::from_bytes(&data[off..]).map_err(|_| Error::Bad)?;
+    let end = off + value.to_bytes().len();
+    if end > data.len() || value.contains('\0') {
+        return Err(Error::Bad);
+    }
+    Ok((value, end))
+}
+
+async fn changed(db: &mut PgConnection, me: i64, after: i32, end: i32) -> Result<Vec<Message>> {
+    Ok(sqlx::query_as("SELECT i.*,c.pts change_pts FROM timeline i
+        JOIN (SELECT * FROM message_changes UNION ALL SELECT * FROM group_changes) c ON c.owner_id=i.owner_id AND c.message_id=i.pts
+        WHERE i.owner_id=$1 AND c.pts>$2 AND c.pts<=$3 ORDER BY c.pts")
+            .bind(me)
+            .bind(after)
+            .bind(end)
+            .fetch_all(db)
+            .await?,
+    )
+}
+
+async fn mutate(db: &mut PgConnection, me: i64, data: &[u8]) -> Result<Vec<u8>> {
+    let flags = word(data, 4)?;
+    let end = 8 + peer_size(word(data, 8)?)?;
+    let input = tl::enums::InputPeer::from_bytes(data.get(8..end).ok_or(Error::Bad)?)
+        .map_err(|_| Error::Bad)?;
+    let to = peer(input, me)?;
+    let id = word(data, end)? as i32;
+    let edit = word(data, 0)? == 0xb106e66c;
+    let value = if edit {
+        if flags & !0x802 != 0 || flags & 0x800 == 0 {
+            return Err(Error::Bad);
+        }
+        let (s, len) = read_text(data, end + 4)?;
+        if len != data.len() || s.trim().is_empty() || s.chars().count() > 4096 {
+            return Err(Error::Bad);
+        }
+        Some(s)
+    } else {
+        if flags & !7 != 0 {
+            return Err(Error::Bad);
+        }
+        if flags & 1 == 0 && data.len() == end + 4 {
+            None
+        } else if word(data, end + 4)? == 0x1cb5c415 {
+            match word(data, end + 8)? {
+                0 if data.len() == end + 12 => None,
+                1 if word(data, end + 12)? == 0x1b2286b8 => {
+                    let (s, len) = read_text(data, end + 16)?;
+                    if len != data.len()
+                        || s.trim().is_empty()
+                        || s.len() > 32
+                        || s.chars().any(char::is_control)
+                    {
+                        return Err(Error::Bad);
+                    }
+                    Some(s)
+                }
+                _ => return Err(Error::Bad),
+            }
+        } else {
+            return Err(Error::Bad);
+        }
+    };
+    let pts = if to < 0 {
+        let room = -to;
+        let (post,sender):(i32,i64)=sqlx::query_as("SELECT p.id,p.sender FROM posts p JOIN group_delivery g ON g.room=p.room AND g.post_id=p.id JOIN members b ON b.room=p.room AND b.member=g.owner_id WHERE g.owner_id=$1 AND g.pts=$2 AND p.room=$3 FOR UPDATE OF p")
+            .bind(me).bind(id).bind(room).fetch_optional(&mut *db).await?.ok_or(Error::Bad)?;
+        if edit && sender != me {
+            return Err(Error::Rpc(403, "MESSAGE_AUTHOR_REQUIRED"));
+        }
+        let members:Vec<i64>=sqlx::query_scalar("SELECT a.id FROM accounts a JOIN members m ON m.member=a.id JOIN group_delivery g ON g.owner_id=a.id AND g.room=m.room WHERE m.room=$1 AND g.post_id=$2 AND a.enabled AND a.directory_active ORDER BY a.id FOR UPDATE OF a")
+        .bind(room).bind(post).fetch_all(&mut *db).await?;
+        if !members.contains(&me) {
+            return Err(Error::Bad);
+        }
+        quota(db, me).await?;
+        if edit {
+            sqlx::query("UPDATE posts SET original_body=coalesce(original_body,body),body=$3,edited=$4 WHERE room=$1 AND id=$2")
+                .bind(room).bind(post).bind(value).bind(now() as i32).execute(&mut *db).await?;
+        } else if let Some(emoji) = value {
+            sqlx::query("INSERT INTO group_reactions VALUES($1,$2,$3,$4) ON CONFLICT(room,post_id,actor) DO UPDATE SET emoji=excluded.emoji")
+                .bind(room).bind(post).bind(me).bind(emoji).execute(&mut *db).await?;
+        } else {
+            sqlx::query("DELETE FROM group_reactions WHERE room=$1 AND post_id=$2 AND actor=$3")
+                .bind(room)
+                .bind(post)
+                .bind(me)
+                .execute(&mut *db)
+                .await?;
+        }
+        sqlx::query_scalar("WITH advanced AS (UPDATE accounts SET pts=pts+1 WHERE id=ANY($1) RETURNING id,pts),
+            written AS (INSERT INTO group_changes SELECT a.id,a.pts,g.pts FROM advanced a JOIN group_delivery g ON a.id=g.owner_id WHERE g.room=$2 AND g.post_id=$3 RETURNING owner_id,pts)
+            SELECT pts FROM written WHERE owner_id=$4").bind(members).bind(room).bind(post).bind(me).fetch_one(&mut *db).await?
+    } else {
+        let members=sqlx::query("SELECT id FROM accounts WHERE id IN ($1,$2) AND enabled AND directory_active AND issuer=(SELECT issuer FROM accounts WHERE id=$1) ORDER BY id FOR UPDATE")
+        .bind(me).bind(to).fetch_all(&mut *db).await?;
+        if members.len() != 1 + usize::from(me != to) {
+            return Err(Error::Bad);
+        }
+        let (sender, random): (i64, i64) = sqlx::query_as(
+            "SELECT sender,random_id FROM inbox WHERE owner_id=$1 AND peer=$2 AND pts=$3",
+        )
+        .bind(me)
+        .bind(to)
+        .bind(id)
+        .fetch_optional(&mut *db)
+        .await?
+        .ok_or(Error::Bad)?;
+        if edit && sender != me {
+            return Err(Error::Rpc(403, "MESSAGE_AUTHOR_REQUIRED"));
+        }
+        quota(db, me).await?;
+        if edit {
+            sqlx::query("UPDATE messages SET original_body=coalesce(original_body,body),body=$3,edited=$4 WHERE sender=$1 AND random_id=$2")
+            .bind(sender).bind(random).bind(value).bind(now() as i32).execute(&mut *db).await?;
+        } else if let Some(emoji) = value {
+            sqlx::query("INSERT INTO reactions VALUES($1,$2,$3,$4) ON CONFLICT(sender,random_id,actor) DO UPDATE SET emoji=excluded.emoji")
+            .bind(sender).bind(random).bind(me).bind(emoji).execute(&mut *db).await?;
+        } else {
+            sqlx::query("DELETE FROM reactions WHERE sender=$1 AND random_id=$2 AND actor=$3")
+                .bind(sender)
+                .bind(random)
+                .bind(me)
+                .execute(&mut *db)
+                .await?;
+        }
+        let pts:i32=sqlx::query_scalar("WITH advanced AS (UPDATE accounts SET pts=pts+1 WHERE id IN ($1,$2) RETURNING id,pts),
+        written AS (INSERT INTO message_changes SELECT a.id,a.pts,i.pts FROM advanced a JOIN inbox i ON a.id=i.owner_id WHERE i.sender=$3 AND i.random_id=$4 RETURNING owner_id,pts)
+        SELECT pts FROM written WHERE owner_id=$1").bind(me).bind(to).bind(sender).bind(random).fetch_one(&mut *db).await?;
+        pts
+    };
+    let changes = changed(db, me, pts - 1, pts).await?;
+    let row = changes.first().ok_or(Error::Busy)?;
+    let mut out = Output::default();
+    out.put(0x74ae4240u32);
+    out.vector(1);
+    out.update(me, row);
+    out.users(
+        me,
+        [(
+            if to < 0 { row.sender } else { to },
+            row.display_name.clone(),
+        )]
+        .into_iter()
+        .collect(),
+    );
+    out.vector(0);
+    out.put(now() as i32);
+    out.put(0i32);
+    Ok(out.0)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -770,6 +1123,7 @@ mod tests {
                 sent_at: 100,
                 body: "first".into(),
                 display_name: "Bob".into(),
+                ..Default::default()
             }],
             true,
         );

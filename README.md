@@ -1,6 +1,6 @@
 # tg-rs
 
-Rust server for an internal messaging pilot. The Android fork in `../Telegram-Android` keeps the official Telegram account path intact. Choose **Start Messaging → Use a custom server** to enter an HTTPS origin and sign in through the enterprise provider. The native Android integration opens Telegram's original main tabs using a dedicated account and a limited [TL transport over HTTPS](docs/workspace.md). It targets direct text and Saved Messages. The companion JSON API also supports groups, channels and files. Stock Telegram clients cannot log in to tg-rs.
+Rust server for an internal messaging pilot. The [Android fork](https://github.com/OpenProjectX/Telegram-Android) is enterprise-only. Enter a work server on launch and authenticate with LDAP or OIDC. Telegram's Android chat UI uses [encrypted MTProto 2.0 over HTTPS](docs/workspace.md) with a small enterprise RPC extension. Stock Telegram clients cannot enroll.
 
 **Status — for isolated evaluation.** This is a single-organization MVP with an independently tested wire path. It has no external security review or production load qualification. The server can read messages and PostgreSQL stores the text. There is no end-to-end encryption.
 
@@ -48,7 +48,7 @@ Local issuance requires database credentials and the master key. Keep it on a de
 
 The deployed pilot uses the [LDAPI configuration](deploy/host/ldap.env). Set TG_AUTH=ldap, TG_LDAP_REALM to a stable directory identifier, TG_LDAP_BASE_DN to the people container and TG_LDAP_URL to an encoded local Unix socket or a verified ldaps:// endpoint. Use HTTPS at the application ingress. Keep TG_LOCAL_ONLY unset. All replicas must share the directory and the same realm value.
 
-On the phone number screen, tap **Use a custom server**, enter `https://tg.openprojectx.org` and sign in with the username and password issued by the administrator. The CLI prompts for the password interactively.
+On the **Work server** screen, enter `https://tg.openprojectx.org` and sign in with the username and password issued by the administrator. The CLI prompts for the password interactively.
 
 ```bash
 python3 client/chat.py --url https://tg.openprojectx.org --ldap USERNAME
@@ -84,7 +84,7 @@ A device lasts at most 15 minutes and never beyond token expiry. Sign in again t
 
 ## Wire contract
 
-The server supports a subset of layers 229 and 233. OIDC enrollment accepts `Authorization: Bearer …`. Both enrollment methods support `X-TG-Layer: 233` (default 229). Treat the entire JSON response as sensitive. It carries an opaque workspace api_token, an auth key in hex, signed 64-bit salt and session ID, account ID, layer and Unix expiry. Use lossless integer decoding. Session keys are derived from a random per-device nonce and an external root key. Root rotation breaks existing MTProto keys. Revoke device records as part of rotation to invalidate workspace tokens as well.
+The server supports a subset of layers 229, 233 and 237. OIDC enrollment accepts `Authorization: Bearer …`. Both enrollment methods support `X-TG-Layer: 233` or the Android fork’s `X-TG-Layer: 237` (default 229). Treat the entire JSON response as sensitive. It carries an opaque workspace api_token, an auth key in hex, signed 64-bit salt and session ID, account ID, layer and Unix expiry. Use lossless integer decoding. Session keys are derived from a random per-device nonce and an external root key. Root rotation breaks existing MTProto keys. Revoke device records as part of rotation to invalidate workspace tokens as well.
 
 Send a single [MTProto 2.0 encrypted message](https://core.telegram.org/mtproto/description) containing a boxed TL method to `POST /api` as `application/octet-stream`. Keep one in-flight RPC per device. Use strictly increasing client message IDs and odd content sequence numbers. Retry uncertain sends with a new envelope and the **same** random ID, recipient and body. The server rejects repeated envelopes and conflicting ID reuse. The CLI prints the random ID for diagnostics. Production clients must persist pending sends before transmitting.
 
@@ -93,12 +93,15 @@ Send a single [MTProto 2.0 encrypted message](https://core.telegram.org/mtproto/
 | invokeWithLayer, initConnection | Enrolled layer and basic initialization without optional flags |
 | help.getConfig, help.getNearestDc, users.getUsers | Minimal single-DC configuration and self lookup |
 | contacts.getContacts | Enabled directory, capped at 1,000 |
-| messages.getDialogs, messages.readHistory | Direct dialogs, read markers and unread counts |
-| contacts.search | Case-insensitive display-name substring within issuer, up to 100 accounts |
-| messages.sendMessage | Direct text to InputPeerUser with access hash zero, 1–4096 Unicode scalar values, no rich content |
+| messages.getDialogs, messages.readHistory | Direct and group dialogs, read markers and unread counts |
+| contacts.search | Case-insensitive name, work email, department or handle substring within issuer, up to 100 accounts |
+| messages.sendMessage | Text and simple replies to InputPeerSelf, InputPeerChat and InputPeerUser with access hash zero, 1–4096 Unicode scalar values, no rich content |
 | messages.getHistory | Reverse chronological, up to 100 rows, exclusive offset_id, nonnegative date and ID filters, zero hash and add_offset |
 | updates.getState | Per-account pts, date, unread count, zero qts and seq |
-| updates.getDifference | Direct messages and read updates, up to 100 per page, optional pts_limit, qts zero |
+| updates.getDifference | Direct and group messages, edits, reactions and read updates, up to 100 per page, optional pts_limit, qts zero |
+| messages.editMessage, messages.sendReaction | Author edits and one emoji per member |
+| messages.search | Per-conversation text search with empty filter |
+| work.request | [Directory, groups, files and cross-chat search](docs/workspace.md) |
 | auth.logOut | Revokes this device |
 
 For live changes set `X-TG-Wait: 1` on getDifference. The server waits up to seven seconds without holding a database connection, then rechecks authorization and history. Use the returned intermediate state for the next page. Persist the cursor only after applying messages. Do not skip missing incoming messages by jumping straight to a send receipt's pts.

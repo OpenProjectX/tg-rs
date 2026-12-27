@@ -152,10 +152,21 @@ def main():
             api(two, path + "/read", b, dict(through=1))
             assert api(two, "files/" + file, b) == b"confidential"
             api(one, "files/" + file, e, status=401)
-        print("PASS group and channel permissions, MinIO attachment ACLs")
+        from telethon.tl.tlobject import TLObject
+        import json
+        def work(device, op, **args):
+            body = struct.pack("<I",0x70b9dc01) + TLObject.serialize_bytes(json.dumps(dict(op=op,**args)))
+            return json.loads(BinaryReader(api(one,"rpc",device,raw=body)).tgread_object().data)
+        assert work(a,"capabilities")["create_groups"]
+        assert work(b,"files",peer=peer)["items"][0]["id"] == file
+        assert not work(e,"files",peer=peer)["items"]
+        assert struct.unpack("<i",api(two,"rpc",a,raw=struct.pack("<Ii",0x70b9dc02,0)))[0]>0
+        print("PASS group and channel permissions, work RPC, notification hints and MinIO attachment ACLs")
         msg = dict(random_id=111, body="hello", file_id=file)
-        assert api(one, "chats/" + str(b_id), a, msg)["id"] == 1
-        api(two, "chats/" + str(a_id) + "/read", b, dict(through=1))
+        sender_id = api(one, "chats/" + str(b_id), a, msg)["id"]
+        receiver_id = api(two, "chats/" + str(a_id), b)["messages"][-1]["id"]
+        assert sender_id > 1 and receiver_id > 1  # group deliveries share the timeline
+        api(two, "chats/" + str(a_id) + "/read", b, dict(through=receiver_id))
         assert api(one, "chats/" + str(b_id), a)["messages"][0]["seen"]
         row = next(d for d in api(one, "dialogs", b)["dialogs"] if d["peer"] == a_id)
         assert row["preview"] == "hello" and row["unread"] == 0 and row["sent_at"] > 0
@@ -169,8 +180,8 @@ def main():
         )
         assert aa.call(f.InvokeWithLayerRequest(233, init)).message_length_max == 4096
         assert len(aa.call(f.contacts.GetContactsRequest(0)).contacts) == 2
-        assert aa.changes(1).other_updates[0].max_id == 1
-        assert bb.changes(1).other_updates[0].max_id == 1
+        assert aa.changes(sender_id).other_updates[0].max_id == sender_id
+        assert bb.changes(receiver_id).other_updates[0].max_id == receiver_id
         ack = aa.send(b_id, "native receipt", 777)
         dialogs = bb.call(
             f.messages.GetDialogsRequest(None, 0, t.InputPeerEmpty(), 20, 0)

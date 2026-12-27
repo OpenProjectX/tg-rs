@@ -11,7 +11,7 @@ use object_store::{ObjectStore, ObjectStoreExt, aws::AmazonS3Builder};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{PgConnection, PgPool};
+use sqlx::PgConnection;
 use std::env;
 type Result<T> = std::result::Result<T, Error>;
 
@@ -56,7 +56,7 @@ pub async fn authenticate(app: &Shared, h: &HeaderMap) -> Result<(i64, i64)> {
         .ok_or(Error::Denied)?;
     let issuer = app.idp.issuer();
     sqlx::query_as("SELECT a.id,d.key_id FROM accounts a JOIN devices d ON a.id=d.owner_id
-        WHERE token_hash=$1 AND a.issuer=$2 AND enabled AND a.generation=d.generation AND expires_at>clock_timestamp()")
+        WHERE token_hash=$1 AND a.issuer=$2 AND enabled AND directory_active AND a.generation=d.generation AND expires_at>clock_timestamp()")
         .bind(Sha256::digest(token.as_bytes()).as_slice()).bind(issuer).fetch_optional(&app.db).await?.ok_or(Error::Denied)
 }
 
@@ -69,6 +69,26 @@ pub async fn mobile_rpc(
 ) -> Result<impl axum::response::IntoResponse> {
     let _permit = app.slots.try_acquire().map_err(|_| Error::Busy)?;
     let (me, kid) = authenticate(&app, &h).await?;
+    // Out-of-band invalidation only. Never tie up a DB connection or block the
+    // ordered MTProto sequence while waiting for another device to write.
+    if body.len() == 8 && body[..4] == 0x70b9dc02u32.to_le_bytes() {
+        let pts = i32::from_le_bytes(body[4..].try_into().unwrap());
+        if pts < 0 {
+            return Err(Error::Bad);
+        }
+        let _wait = app.waiting.try_acquire().map_err(|_| Error::Busy)?;
+        drop(_permit);
+        app.hints.wait(&app.db, me, pts).await?;
+        authenticate(&app, &h).await?;
+        let head: i32 = sqlx::query_scalar("SELECT pts FROM accounts WHERE id=$1")
+            .bind(me)
+            .fetch_one(&app.db)
+            .await?;
+        return Ok((
+            [(axum::http::header::CONTENT_TYPE, "application/octet-stream")],
+            head.to_le_bytes().to_vec(),
+        ));
+    }
     let mut tx = app.db.begin().await?;
     let result = rpc::dispatch(&mut tx, me, kid, 237, &body).await;
     let bytes = match result {
@@ -95,9 +115,22 @@ pub struct Create {
 pub async fn create(
     State(app): State<Shared>,
     h: HeaderMap,
-    Json(mut r): Json<Create>,
+    Json(r): Json<Create>,
 ) -> Result<Json<Value>> {
     let (me, _) = authenticate(&app, &h).await?;
+    let mut tx = app.db.begin().await?;
+    let result = do_create(&mut tx, me, r).await?;
+    tx.commit().await?;
+    Ok(result)
+}
+async fn can_create(db: &mut PgConnection, me: i64) -> Result<bool> {
+    sqlx::query_scalar("SELECT coalesce(p.allow_group_creation,true) FROM accounts a LEFT JOIN organization_policy p ON p.issuer=a.issuer WHERE a.id=$1 AND a.enabled AND a.directory_active")
+        .bind(me).fetch_optional(db).await?.ok_or(Error::Denied)
+}
+async fn do_create(tx: &mut PgConnection, me: i64, mut r: Create) -> Result<Json<Value>> {
+    if !can_create(tx, me).await? {
+        return Err(Error::Rpc(403, "GROUP_CREATION_DISABLED"));
+    }
     r.members.push(me);
     r.members.sort_unstable();
     r.members.dedup();
@@ -108,9 +141,9 @@ pub async fn create(
     {
         return Err(Error::Bad);
     }
-    let mut tx = app.db.begin().await?;
+
     let found: Vec<i64> = sqlx::query_scalar(
-        "SELECT id FROM accounts WHERE id=ANY($1) AND enabled
+        "SELECT id FROM accounts WHERE id=ANY($1) AND enabled AND directory_active
         AND issuer=(SELECT issuer FROM accounts WHERE id=$2) ORDER BY id FOR SHARE",
     )
     .bind(&r.members)
@@ -133,7 +166,7 @@ pub async fn create(
         .bind(r.members)
         .execute(&mut *tx)
         .await?;
-    tx.commit().await?;
+
     Ok(Json(json!({"peer":-id})))
 }
 #[derive(Deserialize)]
@@ -173,7 +206,7 @@ pub async fn dialogs(
                FROM inbox i JOIN messages m USING(sender,random_id)
                WHERE i.owner_id=$1 AND i.peer=a.id ORDER BY i.pts DESC LIMIT 1
            ) d ON true
-           WHERE a.enabled AND a.issuer=(SELECT issuer FROM accounts WHERE id=$1)
+           WHERE a.enabled AND a.directory_active AND a.issuer=(SELECT issuer FROM accounts WHERE id=$1)
            UNION ALL
            SELECT -r.id,r.title,CASE WHEN broadcast THEN 'channel' ELSE 'group' END,
                NOT r.broadcast OR r.owner_id=$1,r.last_id,left(post.body,160),post.sent_at,post.sender
@@ -193,7 +226,7 @@ pub async fn dialogs(
     entries.truncate(100);
     Ok(Json(json!({"user_id":me,"dialogs":entries,"more":more})))
 }
-async fn member(db: &PgPool, me: i64, room: i64) -> Result<()> {
+async fn member(db: &mut PgConnection, me: i64, room: i64) -> Result<()> {
     sqlx::query("SELECT 1 FROM members WHERE room=$1 AND member=$2")
         .bind(room)
         .bind(me)
@@ -230,6 +263,12 @@ pub async fn history(
     Query(q): Query<History>,
 ) -> Result<Json<Value>> {
     let (me, _) = authenticate(&app, &h).await?;
+    let mut tx = app.db.begin().await?;
+    let result = do_history(&mut tx, me, peer, q).await?;
+    tx.commit().await?;
+    Ok(result)
+}
+async fn do_history(tx: &mut PgConnection, me: i64, peer: i64, q: History) -> Result<Json<Value>> {
     let after = q.after.unwrap_or(0);
     let before = q.before.unwrap_or(i32::MAX);
     if after < 0 || before <= after {
@@ -243,7 +282,7 @@ pub async fn history(
          LEFT JOIN receipts r ON r.owner_id=$2 AND r.peer=$1
          WHERE i.owner_id=$1 AND i.peer=$2 AND i.pts>$3 AND i.pts<$4"
     } else {
-        member(&app.db, me, room(peer)?).await?;
+        member(&mut *tx, me, room(peer)?).await?;
         "SELECT p.id,p.sender,a.display_name name,p.body,p.sent_at,p.file_id,f.name filename,false seen
          FROM posts p JOIN accounts a ON a.id=p.sender LEFT JOIN files f ON f.id=p.file_id
          JOIN members m ON m.room=p.room AND m.member=$1 WHERE p.room=-($2::bigint) AND p.id>$3 AND p.id<$4"
@@ -254,7 +293,7 @@ pub async fn history(
         .bind(peer)
         .bind(after)
         .bind(before)
-        .fetch_all(&app.db)
+        .fetch_all(&mut *tx)
         .await?;
     let more = items.len() > 100;
     items.truncate(100);
@@ -265,6 +304,8 @@ pub async fn history(
 }
 #[derive(Deserialize)]
 pub struct Send {
+    #[serde(skip)]
+    reply: Option<i32>,
     random_id: i64,
     body: String,
     file_id: Option<String>,
@@ -276,10 +317,16 @@ pub async fn send(
     Json(msg): Json<Send>,
 ) -> Result<Json<Value>> {
     let (me, _) = authenticate(&app, &h).await?;
+    let mut tx = app.db.begin().await?;
+    let result = do_send(&mut tx, me, peer, msg).await?;
+    tx.commit().await?;
+    Ok(result)
+}
+async fn do_send(tx: &mut PgConnection, me: i64, peer: i64, msg: Send) -> Result<Json<Value>> {
     if msg.body.trim().is_empty() || msg.body.contains('\0') || msg.body.chars().count() > 4096 {
         return Err(Error::Bad);
     }
-    let mut tx = app.db.begin().await?;
+
     if let Some(f) = &msg.file_id {
         sqlx::query("SELECT 1 FROM files WHERE id=$1 AND uploader=$2")
             .bind(f)
@@ -290,44 +337,72 @@ pub async fn send(
     }
     let id = if peer > 0 {
         rpc::send(
-            &mut tx,
+            &mut *tx,
             me,
             peer,
             msg.random_id,
             &msg.body,
             msg.file_id.as_deref(),
+            None,
         )
         .await?
         .0
     } else {
         let rid = room(peer)?;
-        sqlx::query("SELECT id FROM accounts WHERE id=$1 AND enabled FOR UPDATE")
-            .bind(me)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or(Error::Denied)?;
-        sqlx::query("SELECT r.id FROM rooms r JOIN members m ON r.id=m.room WHERE r.id=$1 AND m.member=$2 AND (NOT broadcast OR owner_id=$2) FOR UPDATE OF r")
+        let broadcast:bool=sqlx::query_scalar("SELECT r.broadcast FROM rooms r JOIN members m ON r.id=m.room WHERE r.id=$1 AND m.member=$2 AND (NOT broadcast OR owner_id=$2) FOR UPDATE OF r")
             .bind(rid).bind(me).fetch_optional(&mut *tx).await?.ok_or(Error::Denied)?;
-        let existing: Option<(i32, i64, String, Option<String>)> = sqlx::query_as(
-            "SELECT id,room,body,file_id FROM posts WHERE sender=$1 AND random_id=$2",
+        let accounts: Vec<i64> = sqlx::query_scalar(
+            "SELECT a.id FROM accounts a JOIN members m ON m.member=a.id
+            WHERE m.room=$1 AND a.enabled AND a.directory_active ORDER BY a.id FOR UPDATE OF a",
+        )
+        .bind(rid)
+        .fetch_all(&mut *tx)
+        .await?;
+        if !accounts.contains(&me) {
+            return Err(Error::Denied);
+        }
+        let reply: Option<i32> = if let Some(id) = msg.reply {
+            Some(
+                sqlx::query_scalar(
+                    "SELECT post_id FROM group_delivery WHERE owner_id=$1 AND pts=$2 AND room=$3",
+                )
+                .bind(me)
+                .bind(id)
+                .bind(rid)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(Error::Bad)?,
+            )
+        } else {
+            None
+        };
+        type ExistingPost = (i32, i64, String, Option<String>, Option<i32>);
+        let existing: Option<ExistingPost> = sqlx::query_as(
+            "SELECT id,room,coalesce(original_body,body),file_id,reply_post FROM posts WHERE sender=$1 AND random_id=$2",
         )
         .bind(me)
         .bind(msg.random_id)
         .fetch_optional(&mut *tx)
         .await?;
-        if let Some((id, previous, body, file)) = existing {
-            if previous != rid || body != msg.body || file != msg.file_id {
+        if let Some((id, previous, body, file, prev_reply)) = existing {
+            if prev_reply != reply || previous != rid || body != msg.body || file != msg.file_id {
                 return Err(Error::Bad);
             }
             id
         } else {
-            rpc::quota(&mut tx, me).await?;
-            sqlx::query_scalar("WITH next AS (UPDATE rooms SET last_id=last_id+1 WHERE id=$1 RETURNING last_id)
-              INSERT INTO posts(room,id,sender,random_id,body,file_id) SELECT $1,last_id,$2,$3,$4,$5 FROM next RETURNING id")
-              .bind(rid).bind(me).bind(msg.random_id).bind(msg.body).bind(msg.file_id).fetch_one(&mut *tx).await?
+            rpc::quota(&mut *tx, me).await?;
+            let post:i32=sqlx::query_scalar("WITH next AS (UPDATE rooms SET last_id=last_id+1 WHERE id=$1 RETURNING last_id)
+              INSERT INTO posts(room,id,sender,random_id,body,file_id,reply_post) SELECT $1,last_id,$2,$3,$4,$5,$6 FROM next RETURNING id")
+              .bind(rid).bind(me).bind(msg.random_id).bind(msg.body).bind(msg.file_id).bind(reply).fetch_one(&mut *tx).await?;
+            if !broadcast {
+                sqlx::query("WITH advanced AS (UPDATE accounts SET pts=pts+1 WHERE id=ANY($1) RETURNING id,pts)
+                INSERT INTO group_delivery SELECT id,pts,$2,$3 FROM advanced")
+                    .bind(accounts).bind(rid).bind(post).execute(&mut *tx).await?;
+            }
+            post
         }
     };
-    tx.commit().await?;
+
     Ok(Json(json!({"id":id})))
 }
 
@@ -397,7 +472,35 @@ pub async fn read(db: &mut PgConnection, me: i64, peer: i64, through: i32) -> Re
     .await?
     .rows_affected();
     if peer < 0 {
-        return Ok((0, 0));
+        let point: Option<i32> = sqlx::query_scalar(
+            "SELECT pts FROM group_delivery WHERE owner_id=$1 AND room=$2 AND post_id=$3",
+        )
+        .bind(me)
+        .bind(room(peer)?)
+        .bind(through)
+        .fetch_optional(&mut *db)
+        .await?;
+        if let Some(id) = point
+            && changed != 0
+        {
+            let pts = sqlx::query_scalar(
+                "WITH advanced AS (UPDATE accounts SET pts=pts+1 WHERE id=$1 RETURNING pts)
+                INSERT INTO group_reads SELECT $1,pts,$2,$3 FROM advanced RETURNING pts",
+            )
+            .bind(me)
+            .bind(room(peer)?)
+            .bind(id)
+            .fetch_one(db)
+            .await?;
+            return Ok((pts, 1));
+        }
+        return Ok((
+            sqlx::query_scalar("SELECT pts FROM accounts WHERE id=$1")
+                .bind(me)
+                .fetch_one(db)
+                .await?,
+            0,
+        ));
     }
     if changed == 0 {
         return Ok((
@@ -493,4 +596,222 @@ pub async fn logout(State(app): State<Shared>, h: HeaderMap) -> Result<Json<Valu
     .execute(&app.db)
     .await?;
     Ok(Json(json!({"ok":true})))
+}
+
+// work.request#70b9dc01 data:string = DataJSON
+// Only decoded inside an enrolled, authenticated session. No caller-supplied owner IDs.
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum Work {
+    Capabilities,
+    People {
+        #[serde(default)]
+        q: String,
+        #[serde(default)]
+        after: i64,
+        #[serde(default)]
+        department: String,
+    },
+    Departments,
+    Files {
+        peer: i64,
+    },
+    Groups,
+    Create {
+        title: String,
+        members: Vec<i64>,
+    },
+    History {
+        peer: i64,
+        before: Option<i32>,
+        after: Option<i32>,
+    },
+    Send {
+        peer: i64,
+        body: String,
+        random_id: i64,
+        file_id: Option<String>,
+    },
+    Read {
+        peer: i64,
+        through: i32,
+    },
+    Search {
+        q: String,
+    },
+}
+
+pub async fn work(db: &mut PgConnection, me: i64, text: &str) -> Result<String> {
+    if text.contains("\\u0000") {
+        return Err(Error::Bad);
+    }
+    let query: Work = serde_json::from_str(text).map_err(|_| Error::Bad)?;
+    let value = match query {
+        Work::Capabilities => {
+            json!({"people":true,"groups":true,"search":true,"create_groups":can_create(db,me).await?,
+            "calls":false,"stories":false,"personal_contacts":false})
+        }
+        Work::People {
+            q,
+            after,
+            department,
+        } => {
+            if after < 0 || q.len() > 256 || department.len() > 256 {
+                return Err(Error::Bad);
+            }
+            #[derive(sqlx::FromRow, serde::Serialize)]
+            struct Person {
+                id: i64,
+                name: String,
+                handle: String,
+                email: String,
+                department: String,
+                title: String,
+            }
+            let mut list:Vec<Person>=sqlx::query_as("SELECT id,display_name name,handle,work_email email,department,job_title title
+              FROM accounts WHERE issuer=(SELECT issuer FROM accounts WHERE id=$1) AND enabled AND directory_active
+              AND id<>$1 AND id>$2 AND strpos(lower(display_name||chr(10)||handle||chr(10)||work_email||chr(10)||department),lower($3))>0
+              AND ($4='' OR department=$4 OR starts_with(department,$4||'/')) ORDER BY id LIMIT 51")
+              .bind(me).bind(after).bind(q).bind(department).fetch_all(db).await?;
+            let more = list.len() > 50;
+            list.truncate(50);
+            json!({"items":list,"more":more})
+        }
+        Work::Files { peer } => {
+            #[derive(sqlx::FromRow, serde::Serialize)]
+            struct File {
+                id: String,
+                name: String,
+                size: i32,
+            }
+            let rows: Vec<File> = if peer > 0 {
+                sqlx::query_as("SELECT f.id,f.name,f.size FROM inbox i JOIN messages m USING(sender,random_id) JOIN files f ON f.id=m.file_id WHERE i.owner_id=$1 AND i.peer=$2 ORDER BY i.pts DESC LIMIT 100")
+                .bind(me).bind(peer).fetch_all(db).await?
+            } else {
+                sqlx::query_as("SELECT f.id,f.name,f.size FROM members b JOIN posts p ON p.room=b.room JOIN files f ON f.id=p.file_id WHERE b.member=$1 AND b.room=$2 ORDER BY p.id DESC LIMIT 100")
+                .bind(me).bind(room(peer)?).fetch_all(db).await?
+            };
+            json!({"items":rows})
+        }
+        Work::Departments => {
+            let items:Vec<String>=sqlx::query_scalar("SELECT DISTINCT department FROM accounts WHERE issuer=(SELECT issuer FROM accounts WHERE id=$1) AND enabled AND directory_active AND department<>'' ORDER BY department LIMIT 1000")
+                .bind(me).fetch_all(db).await?;
+            json!({"items":items})
+        }
+        Work::Create { title, members } => {
+            do_create(
+                db,
+                me,
+                Create {
+                    title,
+                    members,
+                    broadcast: false,
+                },
+            )
+            .await?
+            .0
+        }
+        Work::History {
+            peer,
+            before,
+            after,
+        } => do_history(db, me, peer, History { before, after }).await?.0,
+        Work::Send {
+            peer,
+            body,
+            random_id,
+            file_id,
+        } => {
+            do_send(
+                db,
+                me,
+                peer,
+                Send {
+                    reply: None,
+                    body,
+                    random_id,
+                    file_id,
+                },
+            )
+            .await?
+            .0
+        }
+        Work::Read { peer, through } => {
+            let (pts, _) = read(db, me, peer, through).await?;
+            json!({"pts":pts})
+        }
+        Work::Groups => {
+            #[derive(sqlx::FromRow, serde::Serialize)]
+            struct Group {
+                peer: i64,
+                title: String,
+                last: i32,
+                unread: i64,
+            }
+            let items:Vec<Group>=sqlx::query_as("SELECT -r.id peer,r.title,r.last_id last,
+              (SELECT count(*) FROM posts WHERE room=r.id AND sender<>$1 AND id>coalesce(t.through_id,0)) unread
+              FROM members m JOIN rooms r ON r.id=m.room LEFT JOIN receipts t ON t.peer=-r.id AND t.owner_id=m.member
+              WHERE m.member=$1 AND NOT r.broadcast ORDER BY unread DESC,r.id DESC LIMIT 500")
+                .bind(me).fetch_all(db).await?;
+            json!({"items":items})
+        }
+        Work::Search { q } => {
+            if q.trim().is_empty() || q.len() > 256 {
+                return Err(Error::Bad);
+            }
+            #[derive(sqlx::FromRow, serde::Serialize)]
+            struct Hit {
+                peer: i64,
+                id: i32,
+                name: String,
+                body: String,
+                sent_at: i32,
+            }
+            let items: Vec<Hit> = sqlx::query_as(
+                "SELECT i.peer,i.pts id,a.display_name name,left(m.body,240) body,m.sent_at
+                FROM inbox i JOIN messages m USING(sender,random_id) JOIN accounts a ON a.id=i.peer
+                WHERE i.owner_id=$1 AND strpos(lower(m.body),lower($2))>0
+                UNION ALL SELECT -p.room,d.pts,r.title,left(p.body,240),p.sent_at FROM posts p JOIN group_delivery d ON d.room=p.room AND d.post_id=p.id AND d.owner_id=$1
+                JOIN members g ON g.room=p.room JOIN rooms r ON r.id=p.room
+                WHERE g.member=$1 AND NOT r.broadcast AND strpos(lower(p.body),lower($2))>0
+                ORDER BY sent_at DESC,id DESC LIMIT 50",
+            )
+            .bind(me)
+            .bind(q)
+            .fetch_all(db)
+            .await?;
+            json!({"items":items})
+        }
+    };
+    Ok(value.to_string())
+}
+
+pub async fn group_send(
+    db: &mut PgConnection,
+    me: i64,
+    peer: i64,
+    random_id: i64,
+    body: String,
+    reply: Option<i32>,
+) -> Result<(i32, i32)> {
+    let rid = room(peer)?;
+    sqlx::query("SELECT id FROM rooms WHERE id=$1 AND NOT broadcast")
+        .bind(rid)
+        .fetch_optional(&mut *db)
+        .await?
+        .ok_or(Error::Bad)?;
+    let result = do_send(
+        db,
+        me,
+        peer,
+        Send {
+            reply,
+            body,
+            random_id,
+            file_id: None,
+        },
+    )
+    .await?;
+    Ok(sqlx::query_as("SELECT g.pts,p.sent_at FROM group_delivery g JOIN posts p ON p.room=g.room AND p.id=g.post_id
+    WHERE g.owner_id=$1 AND g.room=$2 AND g.post_id=$3").bind(me).bind(rid).bind(result.0["id"].as_i64().ok_or(Error::Bad)? as i32).fetch_one(db).await?)
 }

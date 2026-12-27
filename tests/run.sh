@@ -20,4 +20,5 @@ docker exec -i "$cid" psql -U postgres -v ON_ERROR_STOP=1 <deploy/grants.sql
 export TG_OPERATOR_URL="$DATABASE_URL"
 DATABASE_URL="postgres://tg_runtime:$runtime_password@$(docker port "$cid" 5432/tcp)/postgres"
 PYTHONPATH=client python3 tests/e2e.py
+PYTHONPATH=client python3 tests/actions.py
 PYTHONPATH=client python3 tests/burst.py

@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack
 import os
+import time
 import secrets
 import subprocess
 import tempfile
@@ -64,6 +65,26 @@ userPassword: {password}
 """)
 
         add()
+        reader = "cn=roster,dc=tg,dc=openprojectx,dc=org"
+        reader_password = secrets.token_hex(24)
+        modify(f"""dn: {reader}
+changetype: add
+objectClass: organizationalRole
+objectClass: simpleSecurityObject
+cn: roster
+userPassword: {reader_password}
+""")
+        modify(f"""dn: uid=chen,{BASE}
+changetype: add
+objectClass: inetOrgPerson
+uid: chen
+cn: Chen
+sn: Chen
+mail: work@example.invalid
+ou: Engineering/Platform
+title: Engineer
+userPassword: {password}
+""")
         db_password = secrets.token_hex(20)
         db = stack.enter_context(
             container("postgres:17-alpine", 5432).with_env(
@@ -74,6 +95,9 @@ userPassword: {password}
         env = dict(
             TG_AUTH="ldap",
             TG_LOCAL_ONLY="0",
+            TG_LDAP_READER_DN=reader,
+            TG_LDAP_READER_PASSWORD=reader_password,
+            TG_LDAP_SYNC_SECONDS="5",
             TG_LDAP_REALM="test",
             TG_LDAP_BASE_DN=BASE,
             TG_LDAP_URL="ldapi://" + quote(str(folder / "ldapi"), safe=""),
@@ -111,9 +135,29 @@ userPassword: {password}
         ]:
             login(uid, pw, 401)
         a = login("alice", password)
-        assert Client(two, a).call(f.updates.GetStateRequest()).pts == 0
+        client = Client(two, a)
+        assert client.call(f.updates.GetStateRequest()).pts == 0
         assert api(two, "dialogs", a)["user_id"] == a["user_id"]
         assert login("ALICE", password)["user_id"] == a["user_id"]
+        for _ in range(40):
+            result = client.call(f.contacts.SearchRequest("work@example.invalid", 10))
+            if result.users:
+                break
+            time.sleep(.25)
+        chen, = result.users
+        assert chen.first_name == "Chen"
+        assert client.call(f.contacts.SearchRequest("platform", 10)).users[0].id == chen.id
+        client.send(chen.id, "Before login", 711)
+        c = login("chen", password)
+        assert c["user_id"] == chen.id
+        assert Client(one, c).history(a["user_id"]).messages[0].message == "Before login"
+        modify(f"dn: uid=chen,{BASE}\nchangetype: modify\nreplace: employeeType\nemployeeType: disabled\n")
+        for _ in range(50):
+            if not client.call(f.contacts.SearchRequest("chen", 10)).users:
+                break
+            time.sleep(.25)
+        api(two,"dialogs",c,status=401)
+        login("chen",password,401)
         api(two, "logout", a, {})
         api(one, "dialogs", a, status=401)
         modify(f"dn: {dn}\nchangetype: delete\n")
