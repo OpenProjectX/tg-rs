@@ -29,6 +29,7 @@ with ExitStack() as stack:
 
         def do_GET(self):
             assert self.path.startswith("/v1/")
+            payload=self.rfile.read(int(self.headers.get("Content-Length", 0)))
             r = web.request(
                 self.command,
                 url + self.path,
@@ -37,9 +38,11 @@ with ExitStack() as stack:
                     for k in ["Content-Type", "Authorization"]
                     if k in self.headers
                 },
-                data=self.rfile.read(int(self.headers.get("Content-Length", 0))),
+                data=payload,
                 timeout=10,
             )
+            if self.path == "/v1/rpc":
+                print("TL",payload[:4][::-1].hex(),payload[4:8][::-1].hex(),r.status_code,r.content[:4][::-1].hex(),len(r.content),flush=True)
             self.send_response(r.status_code)
             self.send_header("Content-Length", str(len(r.content)))
             self.send_header(
@@ -73,13 +76,13 @@ with ExitStack() as stack:
             ),
         )
     )
-    for _ in range(150):
+    for _ in range(1800):
         if pin.exists() or proc.poll() is not None:
             break
         time.sleep(0.5)
     assert pin.exists(), "no device code displayed"
     token.approve(pin.read_text())
-    assert proc.wait(timeout=90) == 0
+    assert proc.wait(timeout=180) == 0
     assert (
         api(url, "chats/" + str(alice["user_id"]), bob)["messages"][-1]["body"]
         == "android-reply"

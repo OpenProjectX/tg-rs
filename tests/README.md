@@ -40,7 +40,7 @@ tests/android/smoke.sh
 python tests/android/device.py
 ```
 
-The harness compiles the same EnterpriseActivity source into a temporary launcher. The first check rejects cleartext. The second trusts a throwaway test certificate only in that launcher, forwards loopback ports over adb, approves the device grant in real Keycloak and verifies a reply through the server. The full APK requires a separate build and navigation check described in [the workspace guide](../docs/workspace.md).
+The harness builds the full sibling Android fork with the x86_64 debug variant. Use an emulator without Telegram Beta installed. The first check rejects cleartext. The second uses a temporary debug manifest overlay to trust only the disposable certificate for 127.0.0.1, forwards loopback ports over adb, approves the device grant in Keycloak and checks the reply on the server. The overlay is outside the source tree. Release builds never use it.
 
 ## Local evaluation on 2026-12-27
 

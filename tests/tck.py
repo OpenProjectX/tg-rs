@@ -96,6 +96,11 @@ def main():
         # Android layer 237 sends a folder flag and the older getDifference layout.
         dialogs_req = struct.pack("<7Iq", 0xa0f4cb4f, 2, 0, 0, 0, 0x7f3b18ea, 20, 0)
         api(one, "rpc", raw=dialogs_req, status=401)
+        pins = api(two, "rpc", a, raw=struct.pack("<II", 0xd6b94df2, 0))
+        assert pins[:8] == struct.pack("<II", 0xa749f3e5, 0)
+        assert pins[8:40] == struct.pack("<II", 0x1cb5c415, 0) * 4
+        filters = api(two, "rpc", a, raw=struct.pack("<I", 0xefd48c89))
+        assert filters == struct.pack("<5I", 0x2ad93719, 0, 0x1cb5c415, 1, 0x363293ae)
         response = api(one, "rpc", a, raw=dialogs_req)
         assert struct.unpack_from("<5I", response) == (0x2dfdd993, 0, 0x1cb5c415, 1, 0xfc89f7f3)
         assert struct.unpack_from("<q", response, 28)[0] == a_id

@@ -359,6 +359,26 @@ pub async fn dispatch(
             out.put(pts);
             out.put(count);
         }
+        // The Android controller awaits both the pinned list and regular
+        // dialogs on a reset, even on servers without pinning or archives.
+        0xd6b94df2 if layer == 237 && data.len() == 8 && word(data, 4)? <= 1 => {
+            let pts = sqlx::query_scalar("SELECT pts FROM accounts WHERE id=$1")
+                .bind(me)
+                .fetch_one(&mut *db)
+                .await?;
+            out.put(0xa749f3e5u32);
+            out.put(0i32);
+            for _ in 0..4 {
+                out.vector(0);
+            }
+            out.state(pts, unread_at(db, me, pts).await?);
+        }
+        0xefd48c89 if layer == 237 && data.len() == 4 => {
+            out.put(0x2ad93719u32);
+            out.put(0i32);
+            out.vector(1);
+            out.put(0x363293aeu32);
+        }
         f::messages::GetDialogs::CONSTRUCTOR_ID => {
             let flags = word(data, 4)?;
             let offset = if flags & 2 == 0 { 16 } else { 20 };
@@ -371,6 +391,14 @@ pub async fn dispatch(
                 return Err(Error::Bad);
             }
             let req: f::messages::GetDialogs = parse(data)?;
+            if layer == 237 && req.folder_id == Some(1) {
+                out.put(t::messages::Dialogs::CONSTRUCTOR_ID);
+                out.put(0i32);
+                for _ in 0..4 {
+                    out.vector(0);
+                }
+                return Ok(out.0);
+            }
             if req.folder_id.unwrap_or(0) != 0 {
                 return Err(Error::Rpc(400, "FOLDER_ID_INVALID"));
             }

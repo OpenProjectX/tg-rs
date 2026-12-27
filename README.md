@@ -1,6 +1,6 @@
 # tg-rs
 
-Rust server for an internal messaging pilot. The Android fork in `../Telegram-Android` keeps the official Telegram account path intact. Choose **Custom server** to enter an HTTPS origin and sign in through the enterprise provider. This opens a separate workspace with direct messages, groups, broadcast channels and attachments. The workspace calls the [HTTPS API](docs/workspace.md). It shares the direct message store with the [MTProto CLI](client/chat.py). Stock Telegram clients cannot log in to tg-rs.
+Rust server for an internal messaging pilot. The Android fork in `../Telegram-Android` keeps the official Telegram account path intact. Choose **Custom server** to enter an HTTPS origin and sign in through the enterprise provider. The native Android integration opens Telegram's original main tabs using a dedicated account and a limited [TL transport over HTTPS](docs/workspace.md). It targets direct text and Saved Messages. The companion JSON API also supports groups, channels and files. Stock Telegram clients cannot log in to tg-rs.
 
 **Status — for isolated evaluation.** This is a single-organization MVP with an independently tested wire path. It has no external security review or production load qualification. The server can read messages and PostgreSQL stores the text. There is no end-to-end encryption.
 
