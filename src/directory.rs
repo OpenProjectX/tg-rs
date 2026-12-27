@@ -11,6 +11,7 @@ pub struct Directory {
     base: String,
     pub issuer: String,
     slots: Semaphore,
+    device_lifetime: i64,
 }
 
 #[derive(Deserialize)]
@@ -40,7 +41,18 @@ impl Directory {
             !base.trim().is_empty() && valid_uid(&realm),
             "invalid directory configuration"
         );
+        // Only offer remembered devices where removals are reconciled.
+        let device_lifetime = if env::var("TG_LDAP_SYNC_SECONDS").is_ok() {
+            let days: i64 = env::var("TG_DEVICE_DAYS")
+                .unwrap_or_else(|_| "90".into())
+                .parse()?;
+            anyhow::ensure!((1..=365).contains(&days), "TG_DEVICE_DAYS outside 1..365");
+            days * 86400
+        } else {
+            900
+        };
         Ok(Self {
+            device_lifetime,
             endpoint,
             base,
             issuer: format!("ldap:{realm}"),
@@ -134,7 +146,15 @@ pub async fn login(
             &directory.issuer,
             &subject,
             &name,
-            now() + 900,
+            now()
+                + if headers
+                    .get("x-tg-device")
+                    .is_some_and(|v| v == "persistent")
+                {
+                    directory.device_lifetime
+                } else {
+                    900
+                },
             layer,
         )
         .await?,

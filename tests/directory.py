@@ -115,11 +115,11 @@ userPassword: {password}
             == 401
         )
 
-        def login(name, pw, status=200):
+        def login(name, pw, status=200, remember=False):
             r = web.post(
                 one + "/v1/session/ldap",
                 json=dict(username=name, password=pw),
-                headers={"X-TG-Layer": "233"},
+                headers={"X-TG-Layer": "233", "X-TG-Device": "persistent" if remember else "temporary"},
                 timeout=7,
             )
             assert r.status_code == status, r.status_code
@@ -134,11 +134,13 @@ userPassword: {password}
             ("*", password),
         ]:
             login(uid, pw, 401)
-        a = login("alice", password)
+        a = login("alice", password, remember=True)
+        assert 89*86400 < a["expires_at"] - time.time() <= 90*86400 + 1
         client = Client(two, a)
         assert client.call(f.updates.GetStateRequest()).pts == 0
         assert api(two, "dialogs", a)["user_id"] == a["user_id"]
-        assert login("ALICE", password)["user_id"] == a["user_id"]
+        short = login("ALICE", password)
+        assert short["user_id"] == a["user_id"] and 850 < short["expires_at"] - time.time() <= 901
         for _ in range(40):
             result = client.call(f.contacts.SearchRequest("work@example.invalid", 10))
             if result.users:
@@ -148,7 +150,7 @@ userPassword: {password}
         assert chen.first_name == "Chen"
         assert client.call(f.contacts.SearchRequest("platform", 10)).users[0].id == chen.id
         client.send(chen.id, "Before login", 711)
-        c = login("chen", password)
+        c = login("chen", password, remember=True)
         assert c["user_id"] == chen.id
         assert Client(one, c).history(a["user_id"]).messages[0].message == "Before login"
         modify(f"dn: uid=chen,{BASE}\nchangetype: modify\nreplace: employeeType\nemployeeType: disabled\n")

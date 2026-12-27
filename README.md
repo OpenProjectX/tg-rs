@@ -54,7 +54,7 @@ On the **Work server** screen, enter `https://tg.openprojectx.org` and sign in w
 python3 client/chat.py --url https://tg.openprojectx.org --ldap USERNAME
 ```
 
-The server accepts POST /v1/session/ldap with JSON username and password, binds directly as uid=USERNAME under the configured base, and reads the entryUUID and cn from that entry. It requires inetOrgPerson. Usernames are 1–64 ASCII characters, begin with an alphanumeric character and can contain letters, digits, dot, underscore, hyphen and @. Passwords must be nonempty and at most 1024 bytes. Accounts are keyed by realm and entryUUID. Credentials are used only for the bind. Devices last 15 minutes. The [host guide](deploy/host/README.md) explains provisioning and immediate revocation.
+The server accepts POST /v1/session/ldap with JSON username and password, binds directly as uid=USERNAME under the configured base, and reads the entryUUID and cn from that entry. It requires inetOrgPerson. Usernames are 1–64 ASCII characters, begin with an alphanumeric character and can contain letters, digits, dot, underscore, hyphen and @. Passwords must be nonempty and at most 1024 bytes. Accounts are keyed by realm and entryUUID. Credentials are used only for the bind. Temporary devices last 15 minutes. With LDAP roster sync enabled, clients sending X-TG-Device=persistent get a 90-day device by default. Set TG_DEVICE_DAYS to a value from 1 to 365 to change the lifetime of newly issued remembered devices. The [host guide](deploy/host/README.md) explains provisioning and immediate revocation.
 
 ### Optional OIDC mode
 
@@ -80,7 +80,7 @@ Configure one trusted OIDC provider with the OAuth [device authorization grant](
 
 The CLI discovers the provider, requests `openid tg.chat`, and submits the **access token** to `POST /v1/session` over HTTPS. The server relies on authenticated introspection with active, issuer, subject, expiration, audience and scope checks. This is delegated OAuth authorization from an OIDC provider. The server does not consume ID tokens. Accounts are keyed by issuer and subject. First sign-in adds the account to directory search. All enabled accounts within one issuer can discover and message one another. Display names can collide.
 
-A device lasts at most 15 minutes and never beyond token expiry. Sign in again to renew. Changes at the provider alone may take that long to take effect. For immediate server-side offboarding run `tg-rs disable USER_ID` with operator database credentials. This invalidates existing device generations. `tg-rs enable USER_ID` requires fresh sign-in. Neither operation retracts content already delivered. Login, logout and operator state changes write audit rows.
+An OIDC device lasts at most 15 minutes and never beyond token expiry. Sign in again to renew. Changes at the provider alone may take that long to take effect. For immediate server-side offboarding run `tg-rs disable USER_ID` with operator database credentials. This invalidates existing device generations. `tg-rs enable USER_ID` requires fresh sign-in. Neither operation retracts content already delivered. Login, logout and operator state changes write audit rows.
 
 ## Wire contract
 

@@ -523,7 +523,21 @@ pub async fn read(db: &mut PgConnection, me: i64, peer: i64, through: i32) -> Re
 #[derive(Deserialize)]
 pub struct Upload {
     name: String,
+    compose: Option<bool>,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    parts: Vec<String>,
+    thumbnail: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct Segment {
+    part: Option<usize>,
+    preview: Option<bool>,
+}
+
 pub async fn upload(
     State(app): State<Shared>,
     h: HeaderMap,
@@ -545,6 +559,44 @@ pub async fn upload(
         return Err(Error::Bad);
     }
     let id = hex::encode(rand::random::<[u8; 24]>());
+    if file.compose == Some(true) {
+        if data.len() > 16384 {
+            return Err(Error::Bad);
+        }
+        let manifest: Manifest = serde_json::from_slice(&data).map_err(|_| Error::Bad)?;
+        if !(1..=128).contains(&manifest.parts.len()) {
+            return Err(Error::Bad);
+        }
+        // Count every requested part, including repeats, and never grant access through
+        // a manifest unless the uploader owns all source objects.
+        let (count, size): (i64, i64) = sqlx::query_as(
+            "SELECT count(*),coalesce(sum(f.size),0) FROM unnest($1::text[]) AS p(id)
+             JOIN files f ON f.id=p.id WHERE f.uploader=$2 AND f.parts IS NULL",
+        )
+        .bind(&manifest.parts)
+        .bind(me)
+        .fetch_one(&app.db)
+        .await?;
+        if count != manifest.parts.len() as i64 || size > 134217728 {
+            return Err(Error::Bad);
+        }
+        if let Some(ref preview) = manifest.thumbnail {
+            sqlx::query("SELECT 1 FROM files WHERE uploader=$1 AND id=$2 AND parts IS NULL AND size<=131072")
+                .bind(me).bind(preview).fetch_optional(&app.db).await?.ok_or(Error::Bad)?;
+        }
+        sqlx::query(
+            "INSERT INTO files(id,uploader,name,size,parts,thumbnail) VALUES($1,$2,$3,$4,$5,$6)",
+        )
+        .bind(&id)
+        .bind(me)
+        .bind(file.name)
+        .bind(size as i32)
+        .bind(manifest.parts)
+        .bind(manifest.thumbnail)
+        .execute(&app.db)
+        .await?;
+        return Ok(Json(json!({"file_id":id})));
+    }
     let size = data.len() as i32;
     store
         .put(&id.as_str().into(), data.into())
@@ -563,15 +615,23 @@ pub async fn download(
     State(app): State<Shared>,
     h: HeaderMap,
     Path(id): Path<String>,
+    Query(segment): Query<Segment>,
 ) -> Result<([(&'static str, &'static str); 2], Bytes)> {
     let (me, _) = authenticate(&app, &h).await?;
     let _transfer = app.transfers.try_acquire().map_err(|_| Error::Busy)?;
     let store = app.files.as_ref().ok_or(Error::Busy)?;
-    sqlx::query("SELECT 1 FROM files WHERE id=$1 AND (uploader=$2 OR EXISTS(SELECT 1 FROM messages WHERE file_id=$1 AND recipient=$2)
+    let (parts,thumbnail):(Option<Vec<String>>,Option<String>)=
+        sqlx::query_as("SELECT parts,thumbnail FROM files WHERE id=$1 AND (uploader=$2 OR EXISTS(SELECT 1 FROM messages WHERE file_id=$1 AND recipient=$2)
         OR EXISTS(SELECT 1 FROM posts p JOIN members m ON m.room=p.room WHERE p.file_id=$1 AND m.member=$2))")
         .bind(&id).bind(me).fetch_optional(&app.db).await?.ok_or(Error::Denied)?;
+    let key = match (segment.preview.unwrap_or(false), segment.part, parts) {
+        (true, None, _) => thumbnail.ok_or(Error::Bad)?,
+        (false, None, None) => id,
+        (false, Some(index), Some(list)) => list.get(index).cloned().ok_or(Error::Bad)?,
+        _ => return Err(Error::Bad),
+    };
     let data = store
-        .get(&id.as_str().into())
+        .get(&key.as_str().into())
         .await
         .map_err(|_| Error::Busy)?
         .bytes()
@@ -604,6 +664,9 @@ pub async fn logout(State(app): State<Shared>, h: HeaderMap) -> Result<Json<Valu
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Work {
     Capabilities,
+    Push {
+        token: String,
+    },
     People {
         #[serde(default)]
         q: String,
@@ -613,6 +676,10 @@ enum Work {
         department: String,
     },
     Departments,
+    Preview {
+        peer: i64,
+        message: i32,
+    },
     Files {
         peer: i64,
     },
@@ -641,12 +708,21 @@ enum Work {
     },
 }
 
-pub async fn work(db: &mut PgConnection, me: i64, text: &str) -> Result<String> {
+pub async fn work(db: &mut PgConnection, me: i64, kid: i64, text: &str) -> Result<String> {
     if text.contains("\\u0000") {
         return Err(Error::Bad);
     }
     let query: Work = serde_json::from_str(text).map_err(|_| Error::Bad)?;
     let value = match query {
+        Work::Push { token } => {
+            if !(32..=4096).contains(&token.len()) || !token.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err(Error::Bad);
+            }
+            sqlx::query("INSERT INTO push_devices(device,token) VALUES ($1,$2)
+                ON CONFLICT(device) DO UPDATE SET token=excluded.token WHERE push_devices.token<>excluded.token")
+                .bind(kid).bind(token).execute(db).await?;
+            json!({"ok":true})
+        }
         Work::Capabilities => {
             json!({"people":true,"groups":true,"search":true,"create_groups":can_create(db,me).await?,
             "calls":false,"stories":false,"personal_contacts":false})
@@ -677,18 +753,32 @@ pub async fn work(db: &mut PgConnection, me: i64, text: &str) -> Result<String> 
             list.truncate(50);
             json!({"items":list,"more":more})
         }
+        Work::Preview { peer, message } => {
+            let file: Option<String> = sqlx::query_scalar(
+                "SELECT f.id FROM files f JOIN (
+                   SELECT m.file_id FROM inbox i JOIN messages m USING(sender,random_id)
+                   WHERE i.owner_id=$1 AND i.peer=$2 AND i.pts=$3
+                   UNION ALL
+                   SELECT p.file_id FROM group_delivery d JOIN posts p ON d.room=p.room AND d.post_id=p.id
+                   JOIN members b ON b.room=d.room AND b.member=d.owner_id
+                   WHERE d.owner_id=$1 AND -d.room=$2 AND d.pts=$3
+                 ) visible ON visible.file_id=f.id WHERE f.thumbnail IS NOT NULL")
+                 .bind(me).bind(peer).bind(message).fetch_optional(db).await?;
+            json!({"file":file})
+        }
         Work::Files { peer } => {
             #[derive(sqlx::FromRow, serde::Serialize)]
             struct File {
                 id: String,
                 name: String,
                 size: i32,
+                parts: i32,
             }
             let rows: Vec<File> = if peer > 0 {
-                sqlx::query_as("SELECT f.id,f.name,f.size FROM inbox i JOIN messages m USING(sender,random_id) JOIN files f ON f.id=m.file_id WHERE i.owner_id=$1 AND i.peer=$2 ORDER BY i.pts DESC LIMIT 100")
+                sqlx::query_as("SELECT f.id,f.name,f.size,coalesce(cardinality(f.parts),0) parts FROM inbox i JOIN messages m USING(sender,random_id) JOIN files f ON f.id=m.file_id WHERE i.owner_id=$1 AND i.peer=$2 ORDER BY i.pts DESC LIMIT 100")
                 .bind(me).bind(peer).fetch_all(db).await?
             } else {
-                sqlx::query_as("SELECT f.id,f.name,f.size FROM members b JOIN posts p ON p.room=b.room JOIN files f ON f.id=p.file_id WHERE b.member=$1 AND b.room=$2 ORDER BY p.id DESC LIMIT 100")
+                sqlx::query_as("SELECT f.id,f.name,f.size,coalesce(cardinality(f.parts),0) parts FROM members b JOIN posts p ON p.room=b.room JOIN files f ON f.id=p.file_id WHERE b.member=$1 AND b.room=$2 ORDER BY p.id DESC LIMIT 100")
                 .bind(me).bind(room(peer)?).fetch_all(db).await?
             };
             json!({"items":rows})

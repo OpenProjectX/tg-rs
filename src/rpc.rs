@@ -433,7 +433,7 @@ pub async fn dispatch(
             if end != data.len() {
                 return Err(Error::Bad);
             }
-            let result = crate::workspace::work(db, me, &text)
+            let result = crate::workspace::work(db, me, kid, &text)
                 .await
                 .map_err(|e| match e {
                     Error::Denied => Error::Rpc(403, "ACCESS_DENIED"),

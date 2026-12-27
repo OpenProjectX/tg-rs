@@ -4,6 +4,7 @@ mod directory;
 mod metrics;
 mod negotiation;
 mod notify;
+mod push;
 mod rpc;
 mod wire;
 mod workspace;
@@ -111,7 +112,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     sqlx::query(
-        "SELECT d.key_id,a.send_window,a.directory_active,t.pts FROM devices d JOIN accounts a ON a.id=d.owner_id LEFT JOIN timeline t ON t.owner_id=a.id LIMIT 0",
+        "SELECT d.key_id,a.send_window,a.directory_active,t.pts,p.due,f.parts FROM devices d LEFT JOIN push_devices p ON p.device=d.key_id LEFT JOIN files f ON false JOIN accounts a ON a.id=d.owner_id LEFT JOIN timeline t ON t.owner_id=a.id LIMIT 0",
     )
     .execute(&db)
     .await
@@ -174,6 +175,7 @@ async fn main() -> Result<()> {
             _ => anyhow::bail!("TG_AUTH must be ldap or oidc"),
         }
     };
+    push::start(db.clone())?;
     let cleanup = db.clone();
     tokio::spawn(async move {
         loop {

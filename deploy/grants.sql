@@ -17,3 +17,4 @@ GRANT UPDATE(body,original_body,edited) ON posts TO tg_runtime;
 GRANT SELECT,INSERT,UPDATE,DELETE ON group_reactions TO tg_runtime;
 GRANT SELECT,INSERT ON group_changes TO tg_runtime;
 GRANT SELECT ON organization_policy TO tg_runtime;
+GRANT SELECT,INSERT,UPDATE,DELETE ON push_devices TO tg_runtime;

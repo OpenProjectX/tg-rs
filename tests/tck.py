@@ -167,6 +167,25 @@ def main():
         assert work(b,"files",peer=peer)["items"][0]["id"] == file
         assert not work(e,"files",peer=peer)["items"]
         assert struct.unpack("<i",api(two,"rpc",a,raw=struct.pack("<Ii",0x70b9dc02,0)))[0]>0
+        assert work(b,"push",token="test-registration-"+"a"*40)["ok"]
+        thumb = api(one, "files?name=preview.jpg",a,raw=b"thumbnail")["file_id"]
+        compose = "files?name=large.jpg&compose=true"
+        manifest = dict(parts=[file,thumb],thumbnail=thumb)
+        api(one,compose,e,manifest,status=400)
+        composite = api(two,compose,a,manifest)["file_id"]
+        api(one,compose,a,dict(parts=[composite]),status=400)
+        api(one,"files/"+composite+"?part=0",b,status=401)
+        api(one,"chats/"+str(peer),a,dict(file_id=composite,random_id=827412,body="image"))
+        url="files/"+composite
+        assert api(two,url+"?part=0",b)==b"confidential"
+        assert api(one,url+"?part=1",b)==b"thumbnail"
+        assert api(one,url+"?preview=true",b)==b"thumbnail"
+        api(one,url+"?part=2",b,status=400)
+        api(one,url+"?preview=true",e,status=401)
+        api(one,"files/"+thumb,b,status=401)
+        assert work(b,"files",peer=peer)["items"][0]["parts"]==2
+        api(two,"chats/"+str(peer)+"/read",b,dict(through=3))
+        print("PASS composite attachment ACLs and chunk retries")
         print("PASS group and channel permissions, work RPC, notification hints and MinIO attachment ACLs")
         msg = dict(random_id=111, body="hello", file_id=file)
         sender_id = api(one, "chats/" + str(b_id), a, msg)["id"]

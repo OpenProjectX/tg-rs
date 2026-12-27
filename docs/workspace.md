@@ -4,9 +4,15 @@
 
 The Android fork starts at **Work server**. Enter an approved hostname such as `tg.openprojectx.org`. Check the HTTPS origin before entering credentials. LDAP credentials go to this server. Verify the issuer before approving OIDC device codes. Phone-based sign-in, personal account restoration and the official Telegram request path are disabled.
 
-Open **People** or tap the pencil to find colleagues by name, work handle, email or department. Tap a colleague to start a conversation. Long-press for their work profile. Select **New group**, choose colleagues and give the group a name. The paperclip lists shared files and opens Android’s document picker for sending or saving files and images up to 8 MiB.
+Open **People** or tap the pencil to find colleagues by name, work handle, email or department. Tap a colleague to start a conversation. Long-press for their work profile. Select **New group**, choose colleagues and give the group a name. The paperclip lists shared files and opens Android’s document picker for sending or saving files and images up to 128 MiB.
 
-The client keeps one work session in memory. Sign in again at expiry or after process death. Android can cache chats locally. A data-sync foreground service keeps the live listener active during the session. It does not provide cloud push after process death. Retryable text sends reuse their random ID with a new envelope for each attempt. The app has no persistent offline outbox. Files appear as named messages. Use the paperclip to download them. Some upstream actions are still unavailable.
+The app encrypts enrollment with Android Keystore and reserves sequence numbers before sending. Closing the process preserves enrollment. Sign in again after expiry, administrative revocation, clearing app data or loss of the device key. The LDAP password is never saved. Android can cache chats locally. Protect the device with a screen lock. Remembered LDAP devices require directory sync. Default lifetime is 90 days. Set TG_DEVICE_DAYS before issuing new devices to adjust it. OIDC remains bounded by token expiry.
+
+Pending text sends use Telegram’s SQLite outbox with stable random IDs. A foreground listener, Android scheduled recovery and optional Firebase wake-ups trigger authenticated catch-up. Allow notifications on the device. Android force-stop requires reopening the app. Uploads keep completed part IDs and hashes for restart. Reopening a document depends on the provider granting persistent read access. Use the paperclip to save an original.
+
+### Push operations
+
+Apply migrations and deploy/grants.sql before upgrading. Set TG_FCM_PROJECT and TG_FCM_CREDENTIALS (absolute path to a protected service account JSON file). Grant only cloudmessaging.messages.create. Without these settings there is no cloud delivery. FCM receives a registration token and a constant sync hint. Treat registration tokens as private. The delivery queue coalesces wake-ups by device, retries with a lease and drops expired registrations on logout. Monitor push worker warnings and overdue push_devices.due. For rotation deploy a replacement credential, restart, verify delivery and revoke the old key.
 
 ### Enterprise RPC
 
@@ -56,6 +62,8 @@ All paths use HTTPS. Send JSON except where indicated. GET /v1/config is public 
 | POST /v1/chats/{peer} | Send `{"body":"Hello","random_id":123}` with an optional file_id. Persist a fresh random_id for each send and reuse the exact payload on retry. |
 | POST /v1/chats/{peer}/read | Send `{"through":1}` using a local message ID from the conversation. Read markers advance monotonically. |
 | POST /v1/files?name=report.pdf | Send raw bytes, 1 byte through 8 MiB. Attach the returned file_id to a message with a nonempty caption. |
+| POST /v1/files?name=report.pdf&compose=true | Submit a JSON object with parts (1–128 ordered raw file IDs, 128 MiB total) and optional thumbnail (raw file ID up to 128 KiB). Every source object must belong to the caller. |
+| GET /v1/files/{id}?part=0 | Fetch one zero-based segment of a shared composite. Use preview=true instead for a thumbnail. Keep every referenced part and thumbnail during orphan cleanup. |
 | GET /v1/files/{id} | Binary download for the uploader, direct recipient or member of a room containing the file. |
 | POST /v1/logout | Revoke this device across replicas. |
 
