@@ -114,4 +114,4 @@ For optional post-enrollment [key negotiation](https://core.telegram.org/mtproto
 
 See the [deployment and recovery runbook](docs/operations.md), [workspace and Android guide](docs/workspace.md) and [compatibility tests](tests/README.md). The [earlier architecture proposal](docs/architecture-proposal.md) and [capacity worksheet](capacity.py) describe hypothetical future loads.
 
-The [vendored Grammers source](vendor/) comes from [Grammers](https://codeberg.org/Lonami/grammers) commit b2840bdc1db78047a874ea9dab8996b566097bc4. It includes the layer 229 TL generator, parser, types and AES-IGE module under [MIT](vendor/LICENSE-MIT) or [Apache 2.0](vendor/LICENSE-APACHE). The server implementation is independent of Telegram and Teamgram.
+The [vendored Grammers source](vendor/) comes from [Grammers](https://codeberg.org/Lonami/grammers) commit b2840bdc1db78047a874ea9dab8996b566097bc4. It includes the layer 229 TL generator, parser, types, grammers-crypto interoperability crate and AES-IGE module under [MIT](vendor/LICENSE-MIT) or [Apache 2.0](vendor/LICENSE-APACHE). The server implementation is independent of Telegram and Teamgram.

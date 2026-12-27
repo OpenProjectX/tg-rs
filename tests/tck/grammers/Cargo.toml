@@ -3,5 +3,5 @@ name="grammers-tck"
 version="0.1.0"
 edition="2024"
 [dependencies]
-grammers-crypto={path="../../../../grammers/grammers-crypto"}
-grammers-tl-types={path="../../../../grammers/grammers-tl-types"}
+grammers-crypto={path="../../../vendor/grammers-crypto"}
+grammers-tl-types={path="../../../vendor/grammers-tl-types"}

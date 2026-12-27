@@ -1,6 +1,6 @@
 # Verification
 
-Run from tg-rs on Linux with a local Docker daemon, Python 3.12, stable Rust, OpenSSL development headers, CMake, a C++17 compiler and zlib. Keep ../td and ../grammers alongside this checkout. Use an isolated environment without production secrets. The Testcontainers fixtures publish random ports on loopback and use temporary bind mounts. They clean up on normal exit. Ryuk is disabled by default, so an interrupted process can leave disposable resources.
+Run from tg-rs on Linux with a local Docker daemon, Python 3.12, stable Rust, OpenSSL development headers, CMake, a C++17 compiler and zlib. Keep ../td alongside this checkout. Grammers test dependencies are vendored at the revision in README.md. Use an isolated environment without production secrets. The Testcontainers fixtures publish random ports on loopback and use temporary bind mounts. They clean up on normal exit. Ryuk is disabled by default, so an interrupted process can leave disposable resources.
 
 ```bash
 python3 -m venv .venv
