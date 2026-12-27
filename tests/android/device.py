@@ -49,8 +49,13 @@ with ExitStack() as stack:
             self.send_header(
                 "Content-Type", r.headers.get("Content-Type", "application/json")
             )
-            self.end_headers()
-            self.wfile.write(r.content)
+            try:
+                self.end_headers()
+                self.wfile.write(r.content)
+            except (ssl.SSLEOFError, BrokenPipeError, ConnectionResetError):
+                # Teardown uninstalls the app while the hint connection may still be waiting.
+                if not (self.path == "/v1/rpc" and payload[:4] == bytes.fromhex("02dcb970")):
+                    raise
 
         do_POST = do_GET
 

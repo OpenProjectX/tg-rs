@@ -129,6 +129,12 @@ def main():
                 a,
                 dict(title="Engineering", members=[b_id], broadcast=broadcast),
             )["peer"]
+            if not broadcast:
+                def empty_group_info(device):
+                    return api(one, "rpc", device, raw=struct.pack(
+                        "<IIiIIq", 0xe470bcfd, 0x1cb5c415, 1, 0xfcaafeb7, 0x35a95cb9, -peer))
+                assert struct.unpack_from("<I", empty_group_info(e))[0] == 0x2144ca19
+                assert struct.unpack_from("<I", empty_group_info(b))[0] == 0xa749f3e5
             path = "chats/" + str(peer)
             msg = dict(random_id=peer, body="document", file_id=file)
             assert api(one, path, a, msg) == api(two, path, a, msg)

@@ -35,7 +35,7 @@ def node(**options):
         yield 'http://' + addr, proc
     finally:
         proc.terminate()
-        proc.wait(timeout=5)
+        proc.wait(timeout=15)
 
 
 def device(url, name):

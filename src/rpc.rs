@@ -25,6 +25,19 @@ impl Output {
             self.put(id);
         }
     }
+    fn group(&mut self, id: i64, title: &str, count: i32, date: i32) {
+        self.put(0x41cbf256u32);
+        self.put(1i32 << 18); // default_banned_rights is required by Android for ordinary groups.
+        self.put(id);
+        self.put(title.to_owned());
+        self.put(0x37c1011cu32);
+        self.put(count);
+        self.put(date);
+        self.put(1i32);
+        self.put(0x9f120418u32);
+        self.put((1i32 << 10) | (1 << 15) | (1 << 17)); // fixed membership, title and pins
+        self.put(0i32);
+    }
     fn users(&mut self, me: i64, users: BTreeMap<i64, String>) {
         self.vector(users.len());
         for (id, name) in users {
@@ -174,17 +187,7 @@ impl Output {
         }
         self.vector(chats.len());
         for (id, (title, count, date)) in chats {
-            self.put(0x41cbf256u32);
-            self.put(1i32 << 18); // default_banned_rights is required by Android for ordinary groups.
-            self.put(id);
-            self.put(title.clone());
-            self.put(0x37c1011cu32);
-            self.put(count);
-            self.put(date);
-            self.put(1i32);
-            self.put(0x9f120418u32);
-            self.put((1i32 << 10) | (1 << 15) | (1 << 17)); // fixed membership, title and pins
-            self.put(0i32);
+            self.group(id, title, count, date);
         }
         self.users(me, users);
     }
@@ -359,6 +362,15 @@ async fn dialog_rows(
 }
 
 async fn empty_peer(out: &mut Output, db: &mut PgConnection, me: i64, id: i64) -> Result<()> {
+    if id < 0 {
+        let (title,count):(String,i32)=sqlx::query_as("SELECT title,(SELECT count(*)::int FROM members WHERE room=r.id) FROM rooms r JOIN members b ON b.room=r.id WHERE r.id=$1 AND NOT r.broadcast AND b.member=$2")
+            .bind(-id).bind(me).fetch_optional(db).await?.ok_or(Error::Rpc(400,"PEER_ID_INVALID"))?;
+        empty_dialog(out, id);
+        out.vector(1);
+        out.group(-id, &title, count, now() as i32);
+        out.vector(0);
+        return Ok(());
+    }
     let name: String = sqlx::query_scalar(
         "SELECT display_name FROM accounts WHERE id=$2 AND enabled AND directory_active
         AND issuer=(SELECT issuer FROM accounts WHERE id=$1)",
@@ -368,6 +380,12 @@ async fn empty_peer(out: &mut Output, db: &mut PgConnection, me: i64, id: i64) -
     .fetch_optional(db)
     .await?
     .ok_or(Error::Rpc(400, "PEER_ID_INVALID"))?;
+    empty_dialog(out, id);
+    out.vector(0);
+    out.users(me, [(id, name)].into_iter().collect());
+    Ok(())
+}
+fn empty_dialog(out: &mut Output, id: i64) {
     out.vector(1);
     out.put(t::Dialog::CONSTRUCTOR_ID);
     out.put(0i32);
@@ -378,9 +396,6 @@ async fn empty_peer(out: &mut Output, db: &mut PgConnection, me: i64, id: i64) -
     out.put(0x99622c0cu32);
     out.put(0i32);
     out.vector(0);
-    out.vector(0);
-    out.users(me, [(id, name)].into_iter().collect());
-    Ok(())
 }
 
 pub async fn dispatch(
@@ -721,7 +736,7 @@ pub async fn dispatch(
             peer_size(word(data, 4)?)?;
             let req: f::messages::GetHistory = parse(data)?;
             let to = peer(req.peer, me)?;
-            if req.add_offset != 0
+            if (req.add_offset != 0 && (layer != 237 || !(-101..0).contains(&req.add_offset)))
                 || req.hash != 0
                 || req.limit <= 0
                 || req.min_id < 0
@@ -736,6 +751,16 @@ pub async fn dispatch(
                 .filter(|id| *id > 0)
                 .min()
                 .unwrap_or(i32::MAX);
+            // Around-message and forward pagination count actual messages, skipping pts used for read receipts.
+            let upper = if req.add_offset < 0 && req.offset_id > 0 {
+                let boundary:Option<i32>=sqlx::query_scalar("SELECT pts FROM timeline WHERE owner_id=$1 AND peer=$2 AND pts>=$3 ORDER BY pts OFFSET $4 LIMIT 1")
+                    .bind(me).bind(to).bind(req.offset_id).bind(-req.add_offset).fetch_optional(&mut *db).await?;
+                boundary
+                    .unwrap_or(i32::MAX)
+                    .min(if req.max_id > 0 { req.max_id } else { i32::MAX })
+            } else {
+                upper
+            };
             let rows = sqlx::query_as::<_, Message>(&format!(
                 "{READ} AND i.peer=$2 AND i.pts<$3 AND i.pts>$4
                  AND ($5=0 OR i.sent_at<$5) ORDER BY i.pts DESC LIMIT $6"
