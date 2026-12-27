@@ -38,7 +38,17 @@ pub async fn discovery(State(app): State<Shared>) -> Result<Json<Value>> {
     let files = app.files.is_some();
     match &app.idp {
         crate::auth::Backend::Local => Err(Error::Denied),
-        crate::auth::Backend::Ldap(_) => Ok(Json(json!({"auth":"ldap","files":files}))),
+        crate::auth::Backend::Ldap(_) => {
+            let mut config = json!({"auth":"ldap","files":files});
+            // Only the public Android SDK settings may be disclosed here.
+            if let (Ok(id), Ok(key)) = (
+                env::var("TG_ANDROID_APP_ID"),
+                env::var("TG_ANDROID_API_KEY"),
+            ) {
+                config["firebase"] = json!({"app_id":id,"api_key":key});
+            }
+            Ok(Json(config))
+        }
         crate::auth::Backend::Oidc(p) => {
             let client = env::var("TG_PUBLIC_CLIENT_ID").map_err(|_| Error::Busy)?;
             Ok(Json(

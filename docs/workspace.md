@@ -12,7 +12,7 @@ Pending text sends use Telegram’s SQLite outbox with stable random IDs. A fore
 
 ### Push operations
 
-Apply migrations and deploy/grants.sql before upgrading. Set TG_FCM_PROJECT and TG_FCM_CREDENTIALS (absolute path to a protected service account JSON file). Grant only cloudmessaging.messages.create. Without these settings there is no cloud delivery. FCM receives a registration token and a constant sync hint. Treat registration tokens as private. The delivery queue coalesces wake-ups by device, retries with a lease and drops expired registrations on logout. Monitor push worker warnings and overdue push_devices.due. For rotation deploy a replacement credential, restart, verify delivery and revoke the old key.
+Apply migrations and deploy/grants.sql before upgrading. Set TG_FCM_PROJECT and TG_FCM_CREDENTIALS (absolute path to a protected service account JSON file). Set TG_ANDROID_APP_ID and TG_ANDROID_API_KEY to the public Firebase SDK app ID and Android API key. Never put a server credential in either variable. The signed client accepts this public configuration only from tg.openprojectx.org for the dedicated project openprojectx-messenger. Grant the service account only cloudmessaging.messages.create. Without these settings there is no cloud delivery. FCM receives a registration token and a constant sync hint. Treat registration tokens as private. The delivery queue coalesces wake-ups by device, retries with a lease and drops expired registrations on logout. Monitor push worker warnings and overdue push_devices.due. For rotation deploy a replacement credential, restart, verify delivery and revoke the old key.
 
 ### Enterprise RPC
 
