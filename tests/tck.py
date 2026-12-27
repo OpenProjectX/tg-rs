@@ -96,6 +96,13 @@ def main():
         # Android layer 237 sends a folder flag and the older getDifference layout.
         dialogs_req = struct.pack("<7Iq", 0xa0f4cb4f, 2, 0, 0, 0, 0x7f3b18ea, 20, 0)
         api(one, "rpc", raw=dialogs_req, status=401)
+        self_req = struct.pack("<5I", 0xe470bcfd, 0x1cb5c415, 1, 0xfcaafeb7, 0x7da07ec9)
+        info = api(two, "rpc", a, raw=self_req)
+        assert struct.unpack_from("<I", info)[0] == 0xa749f3e5
+        assert struct.unpack_from("<qi", info, 28) == (a_id, 0)
+        assert api(two, "rpc", a, raw=self_req[:-1])[:4] == struct.pack("<I", 0x2144ca19)
+        mark_self = struct.pack("<IIi", 0x0e306d3a, 0x7da07ec9, -1)
+        assert api(one, "rpc", a, raw=mark_self) == struct.pack("<III", 0x84d19185, 0, 0)
         pins = api(two, "rpc", a, raw=struct.pack("<II", 0xd6b94df2, 0))
         assert pins[:8] == struct.pack("<II", 0xa749f3e5, 0)
         assert pins[8:40] == struct.pack("<II", 0x1cb5c415, 0) * 4
@@ -193,6 +200,8 @@ def main():
         peer_self = t.InputPeerSelf()
         ack = aa.call(f.messages.SendMessageRequest(peer_self, "from wire", random_id=1935))
         assert ack.pts == first["id"] + 1
+        info = api(two, "rpc", a, raw=self_req)
+        assert struct.unpack_from("<qi", info, 28) == (a_id, ack.id)
         history = aa.call(f.messages.GetHistoryRequest(peer_self, 0, None, 0, 20, 0, 0, 0))
         assert [m.message for m in history.messages] == ["from wire", "only me"]
         assert aa.call(f.messages.ReadHistoryRequest(peer_self, ack.id)).pts_count == 0

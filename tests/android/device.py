@@ -87,3 +87,4 @@ with ExitStack() as stack:
         api(url, "chats/" + str(alice["user_id"]), bob)["messages"][-1]["body"]
         == "android-reply"
     )
+    assert [m["body"] for m in api(url, "chats/" + str(alice["user_id"]), alice)["messages"]] == ["private-note"]

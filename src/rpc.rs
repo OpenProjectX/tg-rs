@@ -222,6 +222,62 @@ async fn unread_at(db: &mut PgConnection, me: i64, pts: i32) -> Result<i32> {
     .await?)
 }
 
+async fn dialog_rows(
+    out: &mut Output,
+    db: &mut PgConnection,
+    me: i64,
+    rows: &[Message],
+) -> Result<()> {
+    out.vector(rows.len());
+    let peers: Vec<i64> = rows.iter().map(|r| r.peer).collect();
+    let states:Vec<(i32,i32,i32)>=sqlx::query_as(
+               "SELECT coalesce(r.through_id,0),
+                 coalesce((SELECT i.pts FROM inbox i JOIN inbox other USING(sender,random_id)
+                     WHERE other.owner_id=p.id AND other.pts=o.through_id AND i.owner_id=$1),0),
+                 (SELECT count(*)::int FROM inbox i WHERE i.owner_id=$1 AND i.peer=p.id AND i.sender<>$1 AND i.sender=p.id AND i.pts>coalesce(r.through_id,0))
+                FROM unnest($2::bigint[]) WITH ORDINALITY p(id,n)
+                LEFT JOIN receipts r ON r.owner_id=$1 AND r.peer=p.id
+                LEFT JOIN receipts o ON o.owner_id=p.id AND o.peer=$1 ORDER BY p.n")
+               .bind(me).bind(peers).fetch_all(&mut *db).await?;
+    for (row, (inbox, outbox, unread)) in rows.iter().zip(states) {
+        out.put(t::Dialog::CONSTRUCTOR_ID);
+        out.put(0i32);
+        out.peer(row.peer);
+        for num in [row.pts, inbox, outbox, unread, 0, 0, 0] {
+            out.put(num)
+        }
+        out.put(0x99622c0cu32);
+        out.put(0i32);
+    }
+    out.page(me, rows, &[], Page::Dialogs);
+    Ok(())
+}
+
+async fn empty_peer(out: &mut Output, db: &mut PgConnection, me: i64, id: i64) -> Result<()> {
+    let name: String = sqlx::query_scalar(
+        "SELECT display_name FROM accounts WHERE id=$2 AND enabled
+        AND issuer=(SELECT issuer FROM accounts WHERE id=$1)",
+    )
+    .bind(me)
+    .bind(id)
+    .fetch_optional(db)
+    .await?
+    .ok_or(Error::Rpc(400, "PEER_ID_INVALID"))?;
+    out.vector(1);
+    out.put(t::Dialog::CONSTRUCTOR_ID);
+    out.put(0i32);
+    out.peer(id);
+    for _ in 0..7 {
+        out.put(0i32);
+    }
+    out.put(0x99622c0cu32);
+    out.put(0i32);
+    out.vector(0);
+    out.vector(0);
+    out.users(me, [(id, name)].into_iter().collect());
+    Ok(())
+}
+
 pub async fn dispatch(
     db: &mut PgConnection,
     me: i64,
@@ -345,6 +401,18 @@ pub async fn dispatch(
             peer_size(word(data, 4)?)?;
             let req: f::messages::ReadHistory = parse(data)?;
             let to = peer(req.peer, me)?;
+            // Telegram may mark a local, not-yet-acknowledged self message.
+            // There is no remote receipt or unread state to advance.
+            if to == me {
+                let pts: i32 = sqlx::query_scalar("SELECT pts FROM accounts WHERE id=$1")
+                    .bind(me)
+                    .fetch_one(db)
+                    .await?;
+                out.put(t::messages::AffectedMessages::CONSTRUCTOR_ID);
+                out.put(pts);
+                out.put(0i32);
+                return Ok(out.0);
+            }
             let through: Option<i32> = sqlx::query_scalar(
                 "SELECT max(pts) FROM inbox WHERE owner_id=$1 AND peer=$2 AND ($3=0 OR pts<=$3)",
             )
@@ -358,6 +426,39 @@ pub async fn dispatch(
             out.put(t::messages::AffectedMessages::CONSTRUCTOR_ID);
             out.put(pts);
             out.put(count);
+        }
+        // Android asks for one peer's read markers before loading the first
+        // history page. Validate the vector and non-recursive peer before parsing.
+        0xe470bcfd if layer == 237 => {
+            if word(data, 4)? != 0x1cb5c415
+                || word(data, 8)? != 1
+                || word(data, 12)? != 0xfcaafeb7
+                || data.len() != 16 + peer_size(word(data, 16)?)?
+            {
+                return Err(Error::Bad);
+            }
+            let input = tl::enums::InputPeer::from_bytes(&data[16..]).map_err(|_| Error::Bad)?;
+            let id = peer(input, me)?;
+            let pts = sqlx::query_scalar("SELECT pts FROM accounts WHERE id=$1")
+                .bind(me)
+                .fetch_one(&mut *db)
+                .await?;
+            let rows = sqlx::query_as::<_, Message>(&format!(
+                "{READ} AND i.peer=$2 AND i.pts<=$3 ORDER BY i.pts DESC LIMIT 1"
+            ))
+            .bind(me)
+            .bind(id)
+            .bind(pts)
+            .fetch_all(&mut *db)
+            .await?;
+            out.put(0xa749f3e5u32);
+            out.put(0i32);
+            if rows.is_empty() {
+                empty_peer(&mut out, db, me, id).await?;
+            } else {
+                dialog_rows(&mut out, db, me, &rows).await?;
+            }
+            out.state(pts, unread_at(db, me, pts).await?);
         }
         // The Android controller awaits both the pinned list and regular
         // dialogs on a reset, even on servers without pinning or archives.
@@ -422,48 +523,10 @@ pub async fn dispatch(
                 out.put(0i32)
             }
             if layer == 237 && rows.is_empty() && req.offset_id == 0 && req.offset_date == 0 {
-                // An empty self dialog has no fabricated message or journal event.
-                let name: String =
-                    sqlx::query_scalar("SELECT display_name FROM accounts WHERE id=$1")
-                        .bind(me)
-                        .fetch_one(db)
-                        .await?;
-                out.vector(1);
-                out.put(t::Dialog::CONSTRUCTOR_ID);
-                out.put(0i32);
-                out.peer(me);
-                for _ in 0..7 {
-                    out.put(0i32);
-                }
-                out.put(0x99622c0cu32);
-                out.put(0i32);
-                out.vector(0);
-                out.vector(0);
-                out.users(me, [(me, name)].into_iter().collect());
+                empty_peer(&mut out, db, me, me).await?;
                 return Ok(out.0);
             }
-            out.vector(rows.len());
-            let peers: Vec<i64> = rows.iter().map(|r| r.peer).collect();
-            let states:Vec<(i32,i32,i32)>=sqlx::query_as(
-               "SELECT coalesce(r.through_id,0),
-                 coalesce((SELECT i.pts FROM inbox i JOIN inbox other USING(sender,random_id)
-                     WHERE other.owner_id=p.id AND other.pts=o.through_id AND i.owner_id=$1),0),
-                 (SELECT count(*)::int FROM inbox i WHERE i.owner_id=$1 AND i.peer=p.id AND i.sender<>$1 AND i.sender=p.id AND i.pts>coalesce(r.through_id,0))
-                FROM unnest($2::bigint[]) WITH ORDINALITY p(id,n)
-                LEFT JOIN receipts r ON r.owner_id=$1 AND r.peer=p.id
-                LEFT JOIN receipts o ON o.owner_id=p.id AND o.peer=$1 ORDER BY p.n")
-               .bind(me).bind(peers).fetch_all(db).await?;
-            for (row, (inbox, outbox, unread)) in rows.iter().zip(states) {
-                out.put(t::Dialog::CONSTRUCTOR_ID);
-                out.put(0i32);
-                out.peer(row.peer);
-                for num in [row.pts, inbox, outbox, unread, 0, 0, 0] {
-                    out.put(num)
-                }
-                out.put(0x99622c0cu32);
-                out.put(0i32);
-            }
-            out.page(me, &rows, &[], Page::Dialogs);
+            dialog_rows(&mut out, db, me, &rows).await?;
         }
         f::messages::SendMessage::CONSTRUCTOR_ID => {
             if word(data, 4)? & !0xe2 != 0 {
