@@ -1,0 +1,21 @@
+#!/bin/bash
+# Run as root with the v2.39.0 Linux AMD64 archive, ntfy-config and tg-ntfy.service.
+set -euo pipefail
+cd "$(dirname "$0")"
+umask 077
+echo '42fa440d6a6fa141eb1a7e4ae410be9d47e42589401b861f68cfbb5d93b9c7bb  ntfy_2.39.0_linux_amd64.tar.gz' | sha256sum -c -
+tar -xzf ntfy_2.39.0_linux_amd64.tar.gz ntfy_2.39.0_linux_amd64/ntfy
+install -D -m755 ntfy_2.39.0_linux_amd64/ntfy /usr/local/lib/tg-ntfy/ntfy
+chmod 755 /usr/local/lib/tg-ntfy
+if [[ ! -e /etc/tg-rs/ntfy.yml ]]; then
+    NTFY_BIN=/usr/local/lib/tg-ntfy/ntfy ./ntfy-config
+    install -m600 ntfy.env ntfy.yml /etc/tg-rs/
+    rm ntfy.env ntfy.yml
+fi
+test -s /etc/tg-rs/ntfy.env
+install -m644 tg-ntfy.service /etc/systemd/system/
+install -d -m755 /etc/systemd/system/tg-rs.service.d
+printf '[Unit]\nWants=tg-ntfy.service\nAfter=tg-ntfy.service\n[Service]\nEnvironmentFile=/etc/tg-rs/ntfy.env\n' >/etc/systemd/system/tg-rs.service.d/ntfy.conf
+systemctl daemon-reload
+systemctl enable --now tg-ntfy
+curl --retry 5 --retry-connrefused -fsS http://127.0.0.1:18083/v1/health

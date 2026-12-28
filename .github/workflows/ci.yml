@@ -53,7 +53,9 @@ jobs:
         run: |
           chmod +x "$TG_BIN"
           python -m pip install -r tests/requirements.txt
-          tests/run.sh
+          tests/prepare-ntfy.sh
+          python -m pip install bcrypt==4.3.0
+          NTFY_PYTHON="$(command -v python)" NTFY_BIN="$PWD/target/ntfy/ntfy_2.39.0_linux_amd64/ntfy" tests/run.sh
           python tests/recovery.py
           python tests/restore.py
       - name: Direct OpenLDAP authentication

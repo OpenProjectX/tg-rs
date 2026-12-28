@@ -4,6 +4,7 @@ mod directory;
 mod metrics;
 mod negotiation;
 mod notify;
+mod ntfy;
 mod push;
 mod rpc;
 mod wire;
@@ -36,6 +37,9 @@ struct App {
     transfers: tokio::sync::Semaphore,
     waiting: tokio::sync::Semaphore,
     hints: notify::Hints,
+    ntfy: Option<ntfy::Broker>,
+    streams: Arc<tokio::sync::Semaphore>,
+    shutdown: tokio::sync::watch::Sender<bool>,
 }
 type Shared = Arc<App>;
 fn now() -> i64 {
@@ -112,7 +116,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     sqlx::query(
-        "SELECT d.key_id,a.send_window,a.directory_active,t.pts,p.due,f.parts FROM devices d LEFT JOIN push_devices p ON p.device=d.key_id LEFT JOIN files f ON false JOIN accounts a ON a.id=d.owner_id LEFT JOIN timeline t ON t.owner_id=a.id LIMIT 0",
+        "SELECT d.key_id,a.send_window,a.directory_active,t.pts,p.due,p.provider,f.parts FROM devices d LEFT JOIN push_devices p ON p.device=d.key_id LEFT JOIN files f ON false JOIN accounts a ON a.id=d.owner_id LEFT JOIN timeline t ON t.owner_id=a.id LIMIT 0",
     )
     .execute(&db)
     .await
@@ -175,7 +179,9 @@ async fn main() -> Result<()> {
             _ => anyhow::bail!("TG_AUTH must be ldap or oidc"),
         }
     };
-    push::start(db.clone())?;
+    let ntfy = ntfy::Broker::load()?;
+    push::start(db.clone(), ntfy.clone())?;
+    let (shutdown, _) = tokio::sync::watch::channel(false);
     let cleanup = db.clone();
     tokio::spawn(async move {
         loop {
@@ -197,6 +203,9 @@ async fn main() -> Result<()> {
         db: db.clone(),
         files: workspace::storage()?,
         rsa: negotiation::load()?,
+        ntfy,
+        shutdown: shutdown.clone(),
+        streams: Arc::new(tokio::sync::Semaphore::new(4096)),
         hints: notify::Hints::start(&db).await?,
         transfers: tokio::sync::Semaphore::new(8),
         waiting: tokio::sync::Semaphore::new(4096),
@@ -215,6 +224,7 @@ async fn main() -> Result<()> {
         )
         .route("/api", post(wire::handle))
         .route("/metrics", get(metrics::metrics))
+        .route("/v1/push/ntfy", get(ntfy::subscribe))
         .route("/v1/config", get(workspace::discovery))
         .route("/v1/rpc", post(workspace::mobile_rpc))
         .route("/v1/dialogs", get(workspace::dialogs))
@@ -252,6 +262,7 @@ async fn main() -> Result<()> {
     axum::serve(listener, router)
         .with_graceful_shutdown(async move {
             tokio::select! {_=term.recv()=>(),_=tokio::signal::ctrl_c()=>()}
+            shutdown.send_replace(true);
         })
         .await?;
     db.close().await;

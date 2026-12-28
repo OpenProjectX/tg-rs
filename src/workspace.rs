@@ -674,6 +674,7 @@ pub async fn logout(State(app): State<Shared>, h: HeaderMap) -> Result<Json<Valu
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Work {
     Capabilities,
+    Ntfy,
     Push {
         token: String,
     },
@@ -724,17 +725,39 @@ pub async fn work(db: &mut PgConnection, me: i64, kid: i64, text: &str) -> Resul
     }
     let query: Work = serde_json::from_str(text).map_err(|_| Error::Bad)?;
     let value = match query {
+        Work::Ntfy => {
+            if env::var_os("TG_NTFY_URL").is_none() {
+                return Err(Error::Rpc(503, "NTFY_DISABLED"));
+            }
+            let topic = format!("work-{}", hex::encode(rand::random::<[u8; 24]>()));
+            sqlx::query(
+                "INSERT INTO push_devices(device,token,provider) VALUES($1,$2,'ntfy')
+              ON CONFLICT(device) DO UPDATE SET token=excluded.token,provider='ntfy',attempts=0
+              WHERE push_devices.provider <> 'ntfy'",
+            )
+            .bind(kid)
+            .bind(topic)
+            .execute(db)
+            .await?;
+            json!({"ok":true})
+        }
         Work::Push { token } => {
             if !(32..=4096).contains(&token.len()) || !token.bytes().all(|b| b.is_ascii_graphic()) {
                 return Err(Error::Bad);
             }
-            sqlx::query("INSERT INTO push_devices(device,token) VALUES ($1,$2)
-                ON CONFLICT(device) DO UPDATE SET token=excluded.token WHERE push_devices.token<>excluded.token")
-                .bind(kid).bind(token).execute(db).await?;
+            sqlx::query(
+                "INSERT INTO push_devices(device,token) VALUES ($1,$2)
+                ON CONFLICT(device) DO UPDATE SET token=excluded.token,provider='fcm',attempts=0
+                WHERE push_devices.token<>excluded.token OR push_devices.provider<>'fcm'",
+            )
+            .bind(kid)
+            .bind(token)
+            .execute(db)
+            .await?;
             json!({"ok":true})
         }
         Work::Capabilities => {
-            json!({"people":true,"groups":true,"search":true,"create_groups":can_create(db,me).await?,
+            json!({"ntfy":env::var_os("TG_NTFY_URL").is_some(),"firebase":env::var_os("TG_FCM_CREDENTIALS").is_some() && env::var_os("TG_ANDROID_APP_ID").is_some(),"people":true,"groups":true,"search":true,"create_groups":can_create(db,me).await?,
             "calls":false,"stories":false,"personal_contacts":false})
         }
         Work::People {

@@ -8,9 +8,19 @@ Open **People** or tap the pencil to find colleagues by name, work handle, email
 
 The app encrypts enrollment with Android Keystore and reserves sequence numbers before sending. Closing the process preserves enrollment. Sign in again after expiry, administrative revocation, clearing app data or loss of the device key. The LDAP password is never saved. Android can cache chats locally. Protect the device with a screen lock. Remembered LDAP devices require directory sync. Default lifetime is 90 days. Set TG_DEVICE_DAYS before issuing new devices to adjust it. OIDC remains bounded by token expiry.
 
-Pending text sends use Telegram’s SQLite outbox with stable random IDs. A foreground listener, Android scheduled recovery and optional Firebase wake-ups trigger authenticated catch-up. Allow notifications on the device. Android force-stop requires reopening the app. Uploads keep completed part IDs and hashes for restart. Reopening a document depends on the provider granting persistent read access. Use the paperclip to save an original.
+Pending text sends use Telegram’s SQLite outbox with stable random IDs. Private ntfy wake-ups, Android scheduled recovery and optional Firebase trigger authenticated catch-up. Allow notifications on the device. Android force-stop requires reopening the app. Uploads keep completed part IDs and hashes for restart. Reopening a document depends on the provider granting persistent read access. Use the paperclip to save an original.
 
-### Push operations
+### Private push (default)
+
+The Android APK includes an ntfy listener in its own private Android process. No separate client, broker password or public topic is needed. The app calls the authenticated `ntfy` work RPC to register an opaque topic per enrolled device. It subscribes to `GET /v1/push/ntfy` on the same HTTPS origin with the device bearer. The server constructs the upstream topic itself. Only open, keepalive, sync and revoked lines cross this stream. The broker receives an opaque topic, timing and a fixed sync signal. It receives no chat content, sender, employee name or credentials for the IM API.
+
+The IM process remains the only MTProto writer. An internal Android broadcast triggers authenticated catch-up from PostgreSQL on open or sync. Network errors cause a reconnect with jitter and backoff. Revoking the enrollment prevents retrieval immediately and closes the stream on the next broker event. The broker does not cache messages. The durable timeline supports recovery even if a signal is lost. Background delivery depends on Android allowing the foreground service to run. Reopen the app after force-stop. Android power management and foreground-service time limits can delay delivery.
+
+In Notifications and Sounds, **Use Firebase instead of ntfy** is off by default. Firebase requires explicit selection and a configured deployment. Old FCM registrations retain their type until the upgraded app re-registers. Unavailable push providers never cause an automatic switch to Google. Live synchronization and scheduled recovery are independent.
+
+For a multi-replica deployment all replicas must use the same broker and credentials. [Host setup](../deploy/host/README.md) describes the single-host deployment.
+
+### Optional Firebase
 
 Apply migrations and deploy/grants.sql before upgrading. Set TG_FCM_PROJECT and TG_FCM_CREDENTIALS (absolute path to a protected service account JSON file). Set TG_ANDROID_APP_ID and TG_ANDROID_API_KEY to the public Firebase SDK app ID and Android API key. Never put a server credential in either variable. The signed client accepts this public configuration only from tg.openprojectx.org for the dedicated project openprojectx-messenger. Grant the service account only cloudmessaging.messages.create. Without these settings there is no cloud delivery. FCM receives a registration token and a constant sync hint. Treat registration tokens as private. The delivery queue coalesces wake-ups by device, retries with a lease and drops expired registrations on logout. Monitor push worker warnings and overdue push_devices.due. For rotation deploy a replacement credential, restart, verify delivery and revoke the old key.
 
