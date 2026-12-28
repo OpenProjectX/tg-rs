@@ -127,3 +127,16 @@ with node() as (url, _):
     assert not work(outsider, op="mentions")["items"]
     assert work(alice, op="diagnostics")["provider"] == "none"
     print("PASS team owner, channel membership, replies, mentions and isolation")
+
+    def admin(*args):
+        env = dict(os.environ, DATABASE_URL=os.environ["TG_OPERATOR_URL"])
+        return subprocess.check_output([BIN, *args], env=env, text=True)
+
+    admin("group-policy", str(alice.me), "deny")
+    assert not work(bob, op="capabilities")["create_groups"]
+    admin("group-policy", str(alice.me), "allow")
+    device_id = admin("sessions", str(outsider.me)).split()[0]
+    admin("revoke-session", str(outsider.me), device_id)
+    denied(lambda: outsider.call(f.updates.GetStateRequest()))
+    assert work(bob, op="capabilities")["create_groups"]
+    print("PASS operator policy and single-session revocation")

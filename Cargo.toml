@@ -34,4 +34,4 @@ debug=0
 [workspace]
 resolver = "3"
 members = []
-exclude = ["vendor"]
+exclude = ["vendor", "tests/tck/grammers"]

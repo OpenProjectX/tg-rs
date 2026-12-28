@@ -2,7 +2,7 @@
 
 ## Android
 
-The Android fork starts at **Work server**. Enter an approved hostname such as `tg.openprojectx.org`. Check the HTTPS origin before entering credentials. LDAP credentials go to this server. Verify the issuer before approving OIDC device codes. Phone-based sign-in, personal account restoration and the official Telegram request path are disabled.
+The Android fork starts at **Messaging server**. Enter an approved hostname such as `tg.openprojectx.org`. Check the HTTPS origin before entering credentials. LDAP credentials go to this server. Verify the issuer before approving OIDC device codes. Phone-based sign-in, personal account restoration and the official Telegram request path are disabled.
 
 Open **People** or tap the pencil to find colleagues by name, work handle, email or department. Tap a colleague to start a conversation. Long-press for their work profile. Select **New group**, choose colleagues and give the group a name. The paperclip lists shared files and opens Android’s document picker for sending or saving files and images up to 128 MiB.
 

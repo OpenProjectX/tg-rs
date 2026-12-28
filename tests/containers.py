@@ -44,6 +44,7 @@ def realm(secret, password):
         realm="staff",
         enabled=True,
         sslRequired="all",
+        accessTokenLifespan=900,
         clientScopes=[
             dict(
                 name="tg.chat",
@@ -280,6 +281,11 @@ def services():
             env=dict(os.environ, **env),
             check=True,
         )
+        if os.environ.get("TCK_UNIVERSAL"):
+            env["TCK_KEY"] = subprocess.check_output(
+                [os.environ.get("TG_BIN","target/debug/tg-rs"),"invite","personal"],
+                env=dict(os.environ,**env,TG_PROFILE="community"),text=True
+            ).strip()
         role_password = secrets.token_hex(24)
         grants = Path("deploy/grants.sql").read_text()
         status, output = pg.get_wrapped_container().exec_run(

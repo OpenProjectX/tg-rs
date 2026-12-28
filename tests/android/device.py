@@ -10,8 +10,10 @@ from containers import services
 from e2e import node
 from tck import enroll, api, web
 
+os.environ["TCK_UNIVERSAL"]="1"
 with ExitStack() as stack:
     env, token = stack.enter_context(services())
+    access_key=env.pop("TCK_KEY")
     url, _ = stack.enter_context(node(**env))
     alice = enroll(url, token("alice"))
     bob = enroll(url, token("bob"))
@@ -23,7 +25,9 @@ with ExitStack() as stack:
     )
     cert = Path(env["SSL_CERT_FILE"])
 
+    personal, _ = stack.enter_context(node(**env, TG_PROFILE="community"))
     class Gateway(BaseHTTPRequestHandler):
+        upstream = url
         def log_message(self, *args):
             pass
 
@@ -35,7 +39,7 @@ with ExitStack() as stack:
                 return
             if self.path=="/v1/push/ntfy":
                 try:
-                    with web.get(url+self.path,headers={"Authorization":self.headers["Authorization"]},
+                    with web.get(self.upstream+self.path,headers={"Authorization":self.headers["Authorization"]},
                                  stream=True,timeout=75) as r:
                         self.send_response(r.status_code)
                         self.send_header("Content-Type","text/plain")
@@ -50,7 +54,7 @@ with ExitStack() as stack:
                 return
             r = web.request(
                 self.command,
-                url + self.path,
+                self.upstream + self.path,
                 headers={
                     k: self.headers[k]
                     for k in ["Content-Type", "Authorization", "X-TG-Layer"]
@@ -83,7 +87,14 @@ with ExitStack() as stack:
     front.socket = ctx.wrap_socket(front.socket, server_side=True)
     Thread(target=front.serve_forever, daemon=True).start()
     stack.callback(front.shutdown)
-    for p in [front.server_port, urlsplit(env["TG_ISSUER"]).port]:
+    class PersonalGateway(Gateway):
+        upstream = personal
+
+    community = stack.enter_context(ThreadingHTTPServer(("127.0.0.1",0),PersonalGateway))
+    community.socket = ctx.wrap_socket(community.socket,server_side=True)
+    Thread(target=community.serve_forever,daemon=True).start()
+    stack.callback(community.shutdown)
+    for p in [front.server_port, community.server_port, urlsplit(env["TG_ISSUER"]).port]:
         subprocess.run(
             ["adb", "reverse", "--no-rebind", f"tcp:{p}", f"tcp:{p}"], check=True
         )
@@ -95,6 +106,8 @@ with ExitStack() as stack:
             env=dict(
                 os.environ,
                 TCK_ENDPOINT="https://127.0.0.1:" + str(front.server_port),
+                TCK_COMMUNITY="https://127.0.0.1:" + str(community.server_port),
+                TCK_KEY=access_key,
                 TCK_CERT=str(cert),
                 TCK_PIN=str(pin),
             ),
@@ -107,14 +120,17 @@ with ExitStack() as stack:
     assert pin.exists(), "no device code displayed"
     token.approve(pin.read_text())
     if os.getenv("TG_NTFY_URL"):
-        for _ in range(360):
+        for _ in range(600):
             if proc.poll() is not None:
                 break
             if pin.with_suffix(".wake").exists():
+                bob = enroll(url, token("bob"))
                 api(url,"chats/"+str(alice["user_id"]),bob,dict(body="private-ntfy-test",random_id=441))
                 break
             time.sleep(1)
     assert proc.wait(timeout=420) == 0
+    alice = enroll(url, token("alice"))
+    bob = enroll(url, token("bob"))
     assert (
         api(url, "chats/" + str(alice["user_id"]), bob)["messages"][-2 if os.getenv("TG_NTFY_URL") else -1]["body"]
         == "android-reply"

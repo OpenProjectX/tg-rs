@@ -40,6 +40,8 @@ tests/android/smoke.sh
 python tests/android/device.py
 ```
 
+The account test provisions an invitation on a second test endpoint, signs into the community and work profiles in one APK, restarts Android, then switches back to the work account. The test-only Keycloak realm issues 15-minute access tokens to cover emulator startup.
+
 The harness builds the full sibling Android fork with the x86_64 debug variant. Use an emulator without Telegram Beta installed. The first check rejects cleartext. The second uses a temporary debug manifest overlay to trust only the disposable certificate for 127.0.0.1, forwards loopback ports over adb, approves the device grant in Keycloak and checks the reply on the server. The overlay is outside the source tree. Release builds never use it.
 
 ## Local evaluation on 2026-12-27

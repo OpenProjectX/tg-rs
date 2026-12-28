@@ -53,6 +53,35 @@ def restart():
     wait("Chats")
 restart()
 print("PASS cold restart without another sign-in")
+if "TCK_COMMUNITY" in os.environ:
+    click(wait("People"))
+    wait("Departments")
+    click(wait("Accounts(?:, .*)?"))
+    click(wait("Add account"))
+    wait("Messaging server")
+    field=dump().find(".//*[@class='android.widget.EditText']")
+    click(field)
+    adb("shell","input","keyevent","123")
+    adb("shell","input","keyevent",*(["67"]*len(field.get("text",""))))
+    adb("shell","input","text",os.environ["TCK_COMMUNITY"])
+    adb("shell","input","keyevent","4")
+    click(wait("Continue"))
+    wait("Join your community")
+    for i,value in enumerate(["personal",os.environ["TCK_KEY"]]):
+        click(dump().findall(".//*[@class='android.widget.EditText']")[i])
+        adb("shell","input","text",value)
+        adb("shell","input","keyevent","4")
+    click(wait("Sign in"))
+    wait("Chats")
+    restart()
+    click(wait("People"))
+    wait("Contacts")
+    assert "Departments" not in [n.get("text") for n in dump().iter()]
+    click(wait("Accounts(?:, .*)?"))
+    click(wait("(?i).*alice.*127.*"))
+    wait("Chats")
+    print("PASS community and enterprise accounts survive restart and switch")
+
 # The native RecyclerView draws the preview itself. Only the search field
 # above the first row has a stable accessibility node on all Android versions.
 search=wait("Search Chats")

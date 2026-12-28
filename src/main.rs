@@ -148,6 +148,9 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let (community, role) = platform::config()?;
+    if platform::administer(&db, &args).await? {
+        return Ok(());
+    }
     if let [cmd, handle] = args.as_slice()
         && cmd == "invite"
     {

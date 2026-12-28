@@ -86,3 +86,58 @@ pub async fn login(
         .await?,
     ))
 }
+
+/// Operator-only commands. The runtime role intentionally lacks policy write access.
+/// A policy change and its audit record share one transaction.
+pub async fn administer(db: &sqlx::PgPool, args: &[String]) -> anyhow::Result<bool> {
+    match args {
+        [cmd, id] if cmd == "sessions" => {
+            let owner: i64 = id.parse()?;
+            let rows:Vec<(String,i64,String)>=sqlx::query_as(
+                "SELECT md5(d.key_id::text),extract(epoch FROM expires_at)::bigint,coalesce(provider,'none')
+                 FROM devices d LEFT JOIN push_devices p ON p.device=d.key_id WHERE owner_id=$1
+                 AND expires_at>now() ORDER BY expires_at").bind(owner).fetch_all(db).await?;
+            for (device, expiry, provider) in rows {
+                println!("{device}\t{expiry}\t{provider}");
+            }
+        }
+        [cmd, id, value] if cmd == "revoke-session" || cmd == "group-policy" => {
+            let owner: i64 = id.parse()?;
+            let mut tx = db.begin().await?;
+            let action = if cmd == "revoke-session" {
+                let changed =
+                    sqlx::query("DELETE FROM devices WHERE owner_id=$1 AND md5(key_id::text)=$2")
+                        .bind(owner)
+                        .bind(value)
+                        .execute(&mut *tx)
+                        .await?
+                        .rows_affected();
+                anyhow::ensure!(changed == 1, "unknown session");
+                "admin_revoke_session"
+            } else {
+                anyhow::ensure!(
+                    matches!(value.as_str(), "allow" | "deny"),
+                    "expected allow or deny"
+                );
+                let changed=sqlx::query("INSERT INTO organization_policy(issuer,allow_group_creation)
+                    SELECT issuer,$2 FROM accounts WHERE id=$1 AND issuer<>$3
+                    ON CONFLICT(issuer) DO UPDATE SET allow_group_creation=excluded.allow_group_creation")
+                    .bind(owner).bind(value=="allow").bind(COMMUNITY).execute(&mut *tx).await?.rows_affected();
+                anyhow::ensure!(changed == 1, "expected an organization member");
+                if value == "allow" {
+                    "admin_allow_groups"
+                } else {
+                    "admin_deny_groups"
+                }
+            };
+            sqlx::query("INSERT INTO audit(account_id,action) VALUES($1,$2)")
+                .bind(owner)
+                .bind(action)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}

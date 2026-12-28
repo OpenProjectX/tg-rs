@@ -59,3 +59,17 @@ Threads and Mentions show the most recent 50 matching group messages. Mentions
 use @handle tokens. Notification diagnostics report the current device's
 provider, pending status and last acknowledged ntfy signal. A signal receipt
 does not prove that the user saw the message.
+
+## Operator controls
+
+Run with the database owner credentials on a protected host. These commands
+do not need the master key. The server does not expose them over the network.
+
+* `tg-rs sessions ACCOUNT_ID` lists opaque device identifiers, Unix expiry and provider.
+* `tg-rs revoke-session ACCOUNT_ID DEVICE_IDENTIFIER` revokes one device.
+* `tg-rs group-policy MEMBER_ID deny` disables group and workspace creation
+  for the entire issuer of that member. Use `allow` to re-enable it.
+* `tg-rs disable ACCOUNT_ID` invalidates every session on the account.
+
+The member ID selects the organization affected by group policy. It does not
+identify the human operator. Restrict shell and database access accordingly.
