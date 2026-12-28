@@ -43,6 +43,11 @@ def enroll(url, token):
 
 
 def transport(url, d, helper, recipient):
+    import socket
+    port = web.get(url + "/.well-known/openprojectx", timeout=5).json()["protocol"]["enrolled_tcp_port"]
+    sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+    sock.sendall(bytes.fromhex("eeeeeeee"))
+    stream = sock.makefile("rb")
     key = bytes.fromhex(d["auth_key"])
     prefix = (
         key
@@ -72,15 +77,24 @@ def transport(url, d, helper, recipient):
     for i, (req, expected) in enumerate(queries):
         mid = (time.time_ns() * (1 << 32) // 10**9) & ~3
         frame = run("seal", struct.pack("<qii", mid, 2 * i + 1, len(req)) + req)
-        res = web.post(url + "/api", data=frame, timeout=5)
-        assert res.ok, res.status_code
-        body = run("open", res.content)
+        if i < 2:
+            res = web.post(url + "/api", data=frame, timeout=5)
+            assert res.ok, res.status_code
+            reply = res.content
+        else:
+            sock.sendall(struct.pack("<I", len(frame)) + frame)
+            size, = struct.unpack("<I", stream.read(4))
+            assert 72 <= size <= 8*1024*1024
+            reply = stream.read(size)
+        body = run("open", reply)
         _, seq, n, tag, ref = struct.unpack_from("<qiiIq", body)
         assert (seq, n, tag, ref) == (2 * i + 1, len(body) - 16, 0xF35C6D01, mid)
         obj = BinaryReader(body[28:]).tgread_object()
         assert isinstance(obj, expected)
         responses.append(obj)
         assert web.post(url + "/api", data=frame, timeout=5).status_code == 401
+    stream.close()
+    sock.close()
     assert responses[2].id == responses[3].id == responses[4].messages[0].id
     assert responses[4].messages[0].message == helper
     assert sum(m.message == helper for m in responses[4].messages) == 1
@@ -88,7 +102,7 @@ def transport(url, d, helper, recipient):
 
 
 def main():
-    with services() as (env, token), node(**env) as (one, _), node(**env) as (two, _):
+    with services() as (env, token), node(TG_TCP_BIND="127.0.0.1:0", **env) as (one, _), node(TG_TCP_BIND="127.0.0.1:0", **env) as (two, _):
         assert api(one, "config")["issuer"] == env["TG_ISSUER"]
         a, b, e = [enroll(one, token(name)) for name in ("alice", "bob", "eve")]
         print("PASS Keycloak introspection and PostgreSQL provisioning")

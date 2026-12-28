@@ -5,8 +5,10 @@ mod metrics;
 mod negotiation;
 mod notify;
 mod ntfy;
+mod platform;
 mod push;
 mod rpc;
+mod tcp;
 mod wire;
 mod workspace;
 
@@ -28,6 +30,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tower_http::timeout::TimeoutLayer;
 
 struct App {
+    tcp_port: Option<u16>,
     db: PgPool,
     rsa: Option<openssl::rsa::Rsa<openssl::pkey::Private>>,
     files: Option<Box<dyn object_store::ObjectStore>>,
@@ -116,7 +119,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     sqlx::query(
-        "SELECT d.key_id,a.send_window,a.directory_active,t.pts,p.due,p.provider,f.parts FROM devices d LEFT JOIN push_devices p ON p.device=d.key_id LEFT JOIN files f ON false JOIN accounts a ON a.id=d.owner_id LEFT JOIN timeline t ON t.owner_id=a.id LIMIT 0",
+        "SELECT d.key_id,a.send_window,a.directory_active,t.pts,p.due,p.provider,p.last_wake,f.parts FROM devices d LEFT JOIN push_devices p ON p.device=d.key_id LEFT JOIN files f ON false JOIN accounts a ON a.id=d.owner_id LEFT JOIN timeline t ON t.owner_id=a.id LIMIT 0",
     )
     .execute(&db)
     .await
@@ -144,6 +147,13 @@ async fn main() -> Result<()> {
         tx.commit().await?;
         return Ok(());
     }
+    let (community, role) = platform::config()?;
+    if let [cmd, handle] = args.as_slice()
+        && cmd == "invite"
+    {
+        ensure!(community, "only for TG_PROFILE=community");
+        return platform::invite(&db, handle).await;
+    }
     let mut secret = [0; 32];
     hex::decode_to_slice(env::var("TG_MASTER_KEY")?, &mut secret)?;
     ensure!(secret != [0; 32], "generate a random master key");
@@ -167,7 +177,9 @@ async fn main() -> Result<()> {
     let addr: std::net::SocketAddr = env::var("TG_BIND")
         .unwrap_or_else(|_| "127.0.0.1:8080".into())
         .parse()?;
-    let idp = if env::var("TG_LOCAL_ONLY").as_deref() == Ok("1") {
+    let idp = if community {
+        auth::Backend::Community
+    } else if env::var("TG_LOCAL_ONLY").as_deref() == Ok("1") {
         ensure!(addr.ip().is_loopback(), "local mode requires loopback");
         auth::Backend::Local
     } else {
@@ -180,26 +192,41 @@ async fn main() -> Result<()> {
         }
     };
     let ntfy = ntfy::Broker::load()?;
-    push::start(db.clone(), ntfy.clone())?;
+    if role != platform::Role::Api {
+        push::start(db.clone(), ntfy.clone())?;
+    }
     let (shutdown, _) = tokio::sync::watch::channel(false);
-    let cleanup = db.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            if sqlx::query(
-                "DELETE FROM devices WHERE key_id IN (
+    if role != platform::Role::Api {
+        let cleanup = db.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                if sqlx::query(
+                    "DELETE FROM devices WHERE key_id IN (
                     SELECT key_id FROM devices WHERE expires_at<now()
                     ORDER BY expires_at LIMIT 1000 FOR UPDATE SKIP LOCKED)",
-            )
-            .execute(&cleanup)
-            .await
-            .is_err()
-            {
-                tracing::warn!("device cleanup failed");
+                )
+                .execute(&cleanup)
+                .await
+                .is_err()
+                {
+                    tracing::warn!("device cleanup failed");
+                }
             }
-        }
-    });
+        });
+    }
+    let tcp = if let Ok(bind) = env::var("TG_TCP_BIND")
+        && role != platform::Role::Worker
+    {
+        Some(tokio::net::TcpListener::bind(bind).await?)
+    } else {
+        None
+    };
     let app = Arc::new(App {
+        tcp_port: tcp
+            .as_ref()
+            .map(|l| l.local_addr().map(|a| a.port()))
+            .transpose()?,
         db: db.clone(),
         files: workspace::storage()?,
         rsa: negotiation::load()?,
@@ -213,7 +240,19 @@ async fn main() -> Result<()> {
         idp,
         slots: tokio::sync::Semaphore::new(128),
     });
-    directory::start_sync(app.clone())?;
+    if role != platform::Role::Api {
+        directory::start_sync(app.clone())?;
+    }
+    if role == platform::Role::Worker {
+        let mut term = signal(SignalKind::terminate())?;
+        tokio::select! {_=term.recv()=>(),_=tokio::signal::ctrl_c()=>()}
+        shutdown.send_replace(true);
+        db.close().await;
+        return Ok(());
+    }
+    if let Some(socket) = tcp {
+        tokio::spawn(tcp::serve(socket, app.clone()));
+    }
     let router = Router::new()
         .route("/live", get(|| async { StatusCode::OK }))
         .route("/ready", get(ready))
@@ -225,6 +264,11 @@ async fn main() -> Result<()> {
         .route("/api", post(wire::handle))
         .route("/metrics", get(metrics::metrics))
         .route("/v1/push/ntfy", get(ntfy::subscribe))
+        .route("/.well-known/openprojectx", get(platform::discovery))
+        .route(
+            "/v1/session/community",
+            post(platform::login).layer(DefaultBodyLimit::max(4096)),
+        )
         .route("/v1/config", get(workspace::discovery))
         .route("/v1/rpc", post(workspace::mobile_rpc))
         .route("/v1/dialogs", get(workspace::dialogs))

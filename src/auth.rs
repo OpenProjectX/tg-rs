@@ -8,6 +8,7 @@ use std::{env, time::Duration};
 
 pub enum Backend {
     Local,
+    Community,
     Oidc(Box<Provider>),
     Ldap(crate::directory::Directory),
 }
@@ -15,6 +16,7 @@ impl Backend {
     pub fn issuer(&self) -> &str {
         match self {
             Self::Local => "local",
+            Self::Community => crate::platform::COMMUNITY,
             Self::Oidc(p) => &p.issuer,
             Self::Ldap(p) => &p.issuer,
         }
@@ -197,6 +199,12 @@ pub async fn issue(
         ON CONFLICT (issuer,subject) DO UPDATE SET display_name=excluded.display_name WHERE accounts.enabled AND accounts.directory_active RETURNING id",
     )
         .bind(issuer).bind(subject).bind(name).fetch_optional(&mut *tx).await?.ok_or(Error::Denied)?;
+    if issuer == crate::platform::COMMUNITY {
+        sqlx::query("UPDATE accounts SET handle=subject WHERE id=$1 AND handle=''")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+    }
     let count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM devices d JOIN accounts a ON d.owner_id=a.id
          WHERE a.id=$1 AND d.generation=a.generation AND d.expires_at>clock_timestamp()",

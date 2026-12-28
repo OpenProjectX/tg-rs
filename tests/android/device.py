@@ -28,7 +28,7 @@ with ExitStack() as stack:
             pass
 
         def do_GET(self):
-            assert self.path.startswith("/v1/") or self.path == "/api"
+            assert self.path.startswith("/v1/") or self.path in ("/api","/.well-known/openprojectx")
             payload=self.rfile.read(int(self.headers.get("Content-Length", 0)))
             if self.path=="/api" and pin.with_suffix(".offline").exists():
                 self.send_error(503)

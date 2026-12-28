@@ -518,18 +518,26 @@ pub async fn dispatch(
         }
         f::contacts::GetContacts::CONSTRUCTOR_ID => {
             let _: f::contacts::GetContacts = parse(data)?;
-            let entries:Vec<(i64,String)>=sqlx::query_as("SELECT id,display_name FROM accounts
-                  WHERE issuer=(SELECT issuer FROM accounts WHERE id=$1) AND enabled AND directory_active AND id<>$1 ORDER BY id LIMIT 1000")
+            let entries:Vec<(i64,String,bool)>=sqlx::query_as("SELECT id,display_name,
+                  issuer<>'opx:community' OR EXISTS(SELECT 1 FROM personal_contacts WHERE owner_id=accounts.id AND contact=$1) FROM accounts
+                  WHERE issuer=(SELECT issuer FROM accounts WHERE id=$1) AND enabled AND directory_active AND id<>$1
+                  AND (issuer<>'opx:community' OR EXISTS(SELECT 1 FROM personal_contacts WHERE owner_id=$1 AND contact=accounts.id)) ORDER BY id LIMIT 1000")
                    .bind(me).fetch_all(db).await?;
             out.put(t::contacts::Contacts::CONSTRUCTOR_ID);
             out.vector(entries.len());
-            for (id, _) in &entries {
+            for (id, _, mutual) in &entries {
                 out.put(t::Contact::CONSTRUCTOR_ID);
                 out.put(*id);
-                out.put(true)
+                out.put(*mutual)
             }
             out.put(entries.len() as i32);
-            out.users(me, entries.into_iter().collect());
+            out.users(
+                me,
+                entries
+                    .into_iter()
+                    .map(|(id, name, _)| (id, name))
+                    .collect(),
+            );
         }
         f::messages::ReadHistory::CONSTRUCTOR_ID => {
             peer_size(word(data, 4)?)?;
@@ -852,6 +860,7 @@ pub async fn dispatch(
             let users: Vec<(i64, String)> = sqlx::query_as(
                 "SELECT id,display_name FROM accounts WHERE enabled AND directory_active
                  AND issuer=(SELECT issuer FROM accounts WHERE id=$1)
+                 AND (issuer<>'opx:community' OR lower(handle)=lower($2) OR EXISTS(SELECT 1 FROM personal_contacts WHERE owner_id=$1 AND contact=accounts.id))
                  AND id<>$1 AND strpos(lower(display_name||chr(10)||handle||chr(10)||work_email||chr(10)||department),lower($2))>0 ORDER BY lower(handle)=lower($2) DESC,id LIMIT $3",
             )
             .bind(me)

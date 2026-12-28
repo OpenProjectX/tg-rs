@@ -22,6 +22,7 @@ DATABASE_URL="postgres://tg_runtime:$runtime_password@$(docker port "$cid" 5432/
 PYTHONPATH=client python3 tests/e2e.py
 PYTHONPATH=client python3 tests/actions.py
 PYTHONPATH=client python3 tests/burst.py
+TG_TEST_POSTGRES="$cid" PYTHONPATH=client python3 tests/profiles.py
 if [[ -n "${NTFY_BIN:-}" ]]; then
     PYTHONPATH=client python3 tests/ntfy.py
 fi

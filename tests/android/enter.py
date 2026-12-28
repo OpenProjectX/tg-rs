@@ -33,7 +33,7 @@ def wait(pattern):
     raise AssertionError("Missing UI element " + pattern)
 
 
-wait("Work server")
+wait("Messaging server")
 tree = dump()
 click(tree.find(".//*[@class='android.widget.EditText']"))
 adb("shell", "input", "text", os.environ.get("TCK_ENDPOINT", "http://insecure.example"))

@@ -37,6 +37,7 @@ pub fn storage() -> anyhow::Result<Option<Box<dyn ObjectStore>>> {
 pub async fn discovery(State(app): State<Shared>) -> Result<Json<Value>> {
     let files = app.files.is_some();
     match &app.idp {
+        crate::auth::Backend::Community => Ok(Json(json!({"auth":"community","files":files}))),
         crate::auth::Backend::Local => Err(Error::Denied),
         crate::auth::Backend::Ldap(_) => {
             let mut config = json!({"auth":"ldap","files":files});
@@ -217,6 +218,7 @@ pub async fn dialogs(
                WHERE i.owner_id=$1 AND i.peer=a.id ORDER BY i.pts DESC LIMIT 1
            ) d ON true
            WHERE a.enabled AND a.directory_active AND a.issuer=(SELECT issuer FROM accounts WHERE id=$1)
+           AND (a.issuer<>'opx:community' OR a.id=$1 OR d.pts IS NOT NULL OR EXISTS(SELECT 1 FROM personal_contacts WHERE owner_id=$1 AND contact=a.id))
            UNION ALL
            SELECT -r.id,r.title,CASE WHEN broadcast THEN 'channel' ELSE 'group' END,
                NOT r.broadcast OR r.owner_id=$1,r.last_id,left(post.body,160),post.sent_at,post.sender
@@ -673,6 +675,26 @@ pub async fn logout(State(app): State<Shared>, h: HeaderMap) -> Result<Json<Valu
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Work {
+    Contact {
+        user: i64,
+        remove: bool,
+    },
+    NewSpace {
+        title: String,
+        members: Vec<i64>,
+    },
+    Channel {
+        parent: i64,
+        title: String,
+    },
+    Threads,
+    Thread {
+        peer: i64,
+        root: i32,
+    },
+    Mentions,
+    Diagnostics,
+    WakeReceived,
     Capabilities,
     Ntfy,
     Push {
@@ -724,7 +746,120 @@ pub async fn work(db: &mut PgConnection, me: i64, kid: i64, text: &str) -> Resul
         return Err(Error::Bad);
     }
     let query: Work = serde_json::from_str(text).map_err(|_| Error::Bad)?;
+    let community = std::env::var("TG_PROFILE").as_deref() == Ok("community");
+    if community
+        && matches!(
+            query,
+            Work::NewSpace { .. }
+                | Work::Channel { .. }
+                | Work::Departments
+                | Work::Threads
+                | Work::Thread { .. }
+                | Work::Mentions
+        )
+    {
+        return Err(Error::Rpc(403, "FEATURE_DISABLED"));
+    }
     let value = match query {
+        Work::Contact { user, remove } => {
+            if !community || user == me {
+                return Err(Error::Bad);
+            }
+            if remove {
+                sqlx::query("DELETE FROM personal_contacts WHERE owner_id=$1 AND contact=$2")
+                    .bind(me)
+                    .bind(user)
+                    .execute(db)
+                    .await?;
+            } else {
+                sqlx::query("INSERT INTO personal_contacts SELECT $1,id FROM accounts WHERE id=$2 AND issuer=$3 AND enabled AND directory_active ON CONFLICT DO NOTHING").bind(me).bind(user).bind(crate::platform::COMMUNITY).execute(db).await?;
+            }
+            json!({"ok":true})
+        }
+        Work::NewSpace { title, members } => {
+            let result = do_create(
+                db,
+                me,
+                Create {
+                    title,
+                    members,
+                    broadcast: false,
+                },
+            )
+            .await?
+            .0;
+            let peer = result["peer"].as_i64().ok_or(Error::Bad)?;
+            sqlx::query("INSERT INTO team_spaces(room) VALUES($1)")
+                .bind(-peer)
+                .execute(db)
+                .await?;
+            result
+        }
+        Work::Channel { parent, title } => {
+            let parent = room(parent)?;
+            let members:Vec<i64>=sqlx::query_scalar("SELECT m.member FROM team_spaces s JOIN rooms r ON r.id=s.room JOIN members m ON m.room=r.id WHERE s.room=$1 AND s.parent IS NULL AND r.owner_id=$2")
+                .bind(parent).bind(me).fetch_all(&mut *db).await?;
+            if members.is_empty() {
+                return Err(Error::Rpc(403, "OWNER_REQUIRED"));
+            }
+            let result = do_create(
+                db,
+                me,
+                Create {
+                    title,
+                    members,
+                    broadcast: false,
+                },
+            )
+            .await?
+            .0;
+            let peer = result["peer"].as_i64().ok_or(Error::Bad)?;
+            sqlx::query("INSERT INTO team_spaces(room,parent) VALUES($1,$2)")
+                .bind(-peer)
+                .bind(parent)
+                .execute(db)
+                .await?;
+            result
+        }
+        Work::Mentions | Work::Threads | Work::Thread { .. } => {
+            #[derive(sqlx::FromRow, serde::Serialize)]
+            struct Item {
+                peer: i64,
+                id: i32,
+                name: String,
+                body: String,
+                root: i32,
+            }
+            let (mode, rid, root) = match query {
+                Work::Thread { peer, root } if root > 0 => (2, room(peer)?, root),
+                Work::Threads => (1, 0, 0),
+                Work::Mentions => (0, 0, 0),
+                _ => return Err(Error::Bad),
+            };
+            let items:Vec<Item>=sqlx::query_as(
+             "SELECT -d.room peer,d.pts id,r.title name,left(p.body,240) body,coalesce(parent.pts,d.pts) root
+              FROM group_delivery d JOIN members m ON m.room=d.room AND m.member=d.owner_id
+              JOIN accounts a ON a.id=d.owner_id JOIN rooms r ON r.id=d.room
+              JOIN posts p ON p.room=d.room AND p.id=d.post_id
+              LEFT JOIN group_delivery parent ON parent.owner_id=d.owner_id AND parent.room=p.room AND parent.post_id=p.reply_post
+              WHERE d.owner_id=$1 AND CASE $2::int
+                WHEN 0 THEN p.sender<>$1 AND a.handle<>'' AND ('@'||lower(a.handle))=ANY(regexp_split_to_array(lower(p.body),'[^a-z0-9_@.-]+'))
+                WHEN 1 THEN parent.pts IS NOT NULL
+                ELSE d.room=$3 AND (parent.pts=$4 OR d.pts=$4) END
+              ORDER BY d.pts DESC LIMIT 50")
+              .bind(me).bind(mode).bind(rid).bind(root).fetch_all(db).await?;
+            json!({"items":items})
+        }
+        Work::WakeReceived => {
+            sqlx::query("UPDATE push_devices SET last_wake=clock_timestamp() WHERE device=$1 AND provider='ntfy'").bind(kid).execute(db).await?;
+            json!({"ok":true})
+        }
+        Work::Diagnostics => {
+            let row:Option<(String,i32,bool,Option<i64>)>=sqlx::query_as("SELECT provider,attempts,pending IS NOT NULL,extract(epoch FROM last_wake)::bigint FROM push_devices WHERE device=$1").bind(kid).fetch_optional(db).await?;
+            let (provider, attempts, pending, last_wake) =
+                row.unwrap_or(("none".to_owned(), 0, false, None));
+            json!({"provider":provider,"attempts":attempts,"pending":pending,"last_wake":last_wake})
+        }
         Work::Ntfy => {
             if env::var_os("TG_NTFY_URL").is_none() {
                 return Err(Error::Rpc(503, "NTFY_DISABLED"));
@@ -758,7 +893,7 @@ pub async fn work(db: &mut PgConnection, me: i64, kid: i64, text: &str) -> Resul
         }
         Work::Capabilities => {
             json!({"ntfy":env::var_os("TG_NTFY_URL").is_some(),"firebase":env::var_os("TG_FCM_CREDENTIALS").is_some() && env::var_os("TG_ANDROID_APP_ID").is_some(),"people":true,"groups":true,"search":true,"create_groups":can_create(db,me).await?,
-            "calls":false,"stories":false,"personal_contacts":false})
+            "calls":false,"stories":false,"personal_contacts":community,"workspaces":!community,"threads":!community,"directory":!community,"diagnostics":true})
         }
         Work::People {
             q,
@@ -780,8 +915,9 @@ pub async fn work(db: &mut PgConnection, me: i64, kid: i64, text: &str) -> Resul
             let mut list:Vec<Person>=sqlx::query_as("SELECT id,display_name name,handle,work_email email,department,job_title title
               FROM accounts WHERE issuer=(SELECT issuer FROM accounts WHERE id=$1) AND enabled AND directory_active
               AND id<>$1 AND id>$2 AND strpos(lower(display_name||chr(10)||handle||chr(10)||work_email||chr(10)||department),lower($3))>0
+              AND (NOT $5 OR ($3<>'' AND lower(handle)=lower($3)) OR EXISTS(SELECT 1 FROM personal_contacts c WHERE c.owner_id=$1 AND c.contact=accounts.id))
               AND ($4='' OR department=$4 OR starts_with(department,$4||'/')) ORDER BY id LIMIT 51")
-              .bind(me).bind(after).bind(q).bind(department).fetch_all(db).await?;
+              .bind(me).bind(after).bind(q.trim_start_matches('@')).bind(department).bind(community).fetch_all(db).await?;
             let more = list.len() > 50;
             list.truncate(50);
             json!({"items":list,"more":more})
@@ -871,10 +1007,13 @@ pub async fn work(db: &mut PgConnection, me: i64, kid: i64, text: &str) -> Resul
                 last: i32,
                 participants: i32,
                 unread: i64,
+                space: bool,
+                parent: Option<i64>,
+                owner: bool,
             }
-            let items:Vec<Group>=sqlx::query_as("SELECT -r.id peer,r.title,r.last_id last,(SELECT count(*)::int FROM members WHERE room=r.id) participants,
+            let items:Vec<Group>=sqlx::query_as("SELECT -r.id peer,r.title,r.last_id last,s.room IS NOT NULL space,-s.parent parent,r.owner_id=$1 AS owner,(SELECT count(*)::int FROM members WHERE room=r.id) participants,
               (SELECT count(*) FROM posts WHERE room=r.id AND sender<>$1 AND id>coalesce(t.through_id,0)) unread
-              FROM members m JOIN rooms r ON r.id=m.room LEFT JOIN receipts t ON t.peer=-r.id AND t.owner_id=m.member
+              FROM members m JOIN rooms r ON r.id=m.room LEFT JOIN team_spaces s ON s.room=r.id LEFT JOIN receipts t ON t.peer=-r.id AND t.owner_id=m.member
               WHERE m.member=$1 AND NOT r.broadcast ORDER BY unread DESC,r.id DESC LIMIT 500")
                 .bind(me).fetch_all(db).await?;
             json!({"items":items})

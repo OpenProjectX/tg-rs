@@ -1,6 +1,8 @@
 # tg-rs
 
-Rust server for an internal messaging pilot. The [Android fork](https://github.com/OpenProjectX/Telegram-Android) is enterprise-only. Enter a work server on launch and authenticate with LDAP or OIDC. Telegram's Android chat UI uses [encrypted MTProto 2.0 over HTTPS](docs/workspace.md) with a small enterprise RPC extension. Stock Telegram clients cannot enroll.
+See [universal profiles, server roles and Android discovery](docs/universal.md). The existing enterprise installation remains the default.
+
+Rust server for an internal messaging pilot. The [Android fork](https://github.com/OpenProjectX/Telegram-Android) is shared by both profiles. For enterprise, enter a work server on launch and authenticate with LDAP or OIDC. Telegram's Android chat UI uses [encrypted MTProto 2.0 over HTTPS](docs/workspace.md) with a small enterprise RPC extension. Stock Telegram clients cannot enroll.
 
 **Status — for isolated evaluation.** This is a single-organization MVP with an independently tested wire path. It has no external security review or production load qualification. The server can read messages and PostgreSQL stores the text. There is no end-to-end encryption.
 
