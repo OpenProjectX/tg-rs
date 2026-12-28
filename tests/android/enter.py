@@ -122,3 +122,25 @@ restart()
 time.sleep(4)
 offline.unlink()
 time.sleep(16)
+
+if os.getenv("TG_NTFY_URL"):
+    pkg="org.telegram.messenger.beta"
+    adb("shell","pm","grant",pkg,"android.permission.POST_NOTIFICATIONS")
+    adb("shell","input","keyevent","3")
+    time.sleep(3)
+    pid=adb("shell","pidof",pkg).decode().strip()
+    listener=adb("shell","pidof",pkg+":workpush").strip()
+    assert listener and pid.isdigit()
+    # Reclaim only the disposable test application's UI process, without force-stopping its package.
+    adb("shell","run-as",pkg,"kill","-9",pid)
+    time.sleep(2)
+    assert adb("shell","pidof",pkg+":workpush").strip()==listener
+    assert subprocess.run(["adb","shell","pidof",pkg]).returncode!=0
+    Path(os.environ["TCK_PIN"]).with_suffix(".wake").touch()
+    for _ in range(30):
+        if b"private-ntfy-test" in adb("shell","dumpsys","notification","--noredact"):
+            print("PASS ntfy received after main process death")
+            break
+        time.sleep(1)
+    else:
+        raise AssertionError("No notification after main process death")

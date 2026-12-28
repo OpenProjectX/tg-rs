@@ -33,6 +33,21 @@ with ExitStack() as stack:
             if self.path=="/api" and pin.with_suffix(".offline").exists():
                 self.send_error(503)
                 return
+            if self.path=="/v1/push/ntfy":
+                try:
+                    with web.get(url+self.path,headers={"Authorization":self.headers["Authorization"]},
+                                 stream=True,timeout=75) as r:
+                        self.send_response(r.status_code)
+                        self.send_header("Content-Type","text/plain")
+                        self.end_headers()
+                        for event in r.iter_lines(chunk_size=1):
+                            assert event in (b"open",b"keepalive",b"sync",b"revoked")
+                            self.wfile.write(event+b"\n")
+                            self.wfile.flush()
+                            print("ntfy",event.decode(),flush=True)
+                except (ssl.SSLEOFError,BrokenPipeError,ConnectionResetError):
+                    pass
+                return
             r = web.request(
                 self.command,
                 url + self.path,
@@ -91,9 +106,17 @@ with ExitStack() as stack:
         time.sleep(0.5)
     assert pin.exists(), "no device code displayed"
     token.approve(pin.read_text())
+    if os.getenv("TG_NTFY_URL"):
+        for _ in range(360):
+            if proc.poll() is not None:
+                break
+            if pin.with_suffix(".wake").exists():
+                api(url,"chats/"+str(alice["user_id"]),bob,dict(body="private-ntfy-test",random_id=441))
+                break
+            time.sleep(1)
     assert proc.wait(timeout=420) == 0
     assert (
-        api(url, "chats/" + str(alice["user_id"]), bob)["messages"][-1]["body"]
+        api(url, "chats/" + str(alice["user_id"]), bob)["messages"][-2 if os.getenv("TG_NTFY_URL") else -1]["body"]
         == "android-reply"
     )
     assert [m["body"] for m in api(url, "chats/" + str(alice["user_id"]), alice)["messages"]] == ["private-note"]
