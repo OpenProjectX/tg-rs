@@ -1,0 +1,27 @@
+name: Deploy Nginx site
+on:
+  push:
+    branches: [master]
+    paths:
+      - deploy/host/nginx.conf
+      - deploy/known_hosts
+      - .github/workflows/nginx.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  nginx:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    concurrency: tg-rs-production
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: OpenProjectX/jenkins-pipelines/nginx-site@c84e0fa40a0136ced3ad50d5e528f04df223d072
+        with:
+          host: 77.216.255.229
+          site: deploy/host/nginx.conf
+          known-hosts: deploy/known_hosts
+          ssh-key: ${{ secrets.NGINX_SITE_KEY }}

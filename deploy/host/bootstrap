@@ -26,7 +26,7 @@ ENV
 cat /opt/pg-vm/tg.env ldap.env >>/etc/tg-rs/server.env
 ./enable-roster
 if test -e r2.env; then install -m600 r2.env /etc/tg-rs/r2.env; fi
-# nginx-vm provisions the site and Certbot hook after the app is ready.
+# nginx-vm provisions access and renewal. The site workflow installs routes.
 systemctl daemon-reload
 systemctl enable --now tg-rs
 printf '\nrestrict,command="/usr/local/sbin/tg-rs-ci-install" %s\n' "$(cat tg-rs-ci.pub)" >>/root/.ssh/authorized_keys

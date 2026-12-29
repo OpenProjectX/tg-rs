@@ -2,6 +2,9 @@ name: Build, verify and deploy tg-rs
 on:
   push:
     branches: [master]
+    paths-ignore:
+      - deploy/host/nginx.conf
+      - .github/workflows/nginx.yml
   pull_request:
     branches: [master]
   workflow_dispatch:

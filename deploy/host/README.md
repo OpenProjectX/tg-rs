@@ -4,21 +4,22 @@ The pilot runs at https://tg.openprojectx.org on Ubuntu 26.04. Nginx accepts TLS
 
 ## Manage the HTTPS site
 
-`deploy/host/nginx.conf` is the source for this site's routing, rate limits and
-buffering. Keep the certificate paths unchanged when updating routes. After
-review, run the following in the private OpenProjectX/nginx-vm checkout
-with this repository next to it. Review the staged site before applying.
+Edit `deploy/host/nginx.conf` here and push to master. The Deploy Nginx site
+workflow runs separately from Rust CI and can also be dispatched from master.
+A site-only change does not rebuild or restart tg-rs. Revert the change and
+push again to roll it back. For mixed changes keep routes compatible with
+both binary versions during the rollout.
 
-```bash
-./sync-tg
-git diff -- sites/
-./deploy check
-./deploy apply
-```
+The shared nginx-site action sends the committed file with the dedicated
+NGINX_SITE_KEY and deploy/known_hosts. The VM accepts only this TLS hostname,
+loopback port 18082, tg rate zones and a restricted native syntax. Use exact
+or anchored routes, limits, timeouts and buffering as in the current file.
+Keep one directive per line and use whole-line comments. The server checks
+nginx -t, reloads on change, tests HTTPS and restores failed changes.
+NGINX_SITE_KEY cannot install the app binary. Keep TLS and admin keys on the VM.
 
-The infrastructure playbook manages the enabled site and renewal hook.
-Application CI only deploys the binary. Never send the host key material or
-administrator SSH credentials to application CI.
+For a new host, provision the certificate and enroll the site public key
+through nginx-vm before dispatching the workflow.
 
 ## Manage staff over SSH
 
@@ -69,7 +70,7 @@ by pg-vm. Never rerun bootstrap on an existing LDAP installation.
 
 GitHub-hosted runners execute the pinned OpenProjectX/jenkins-pipelines composite action with Jenkinsfile and .jenkins/workflows/ci.yaml. The Docker build runs Rust tests and exports its binary. The TCK job uses that artifact with PostgreSQL, OpenLDAP, TDLib, Grammers, and disposable OIDC and S3 fixtures. Only a successful current master build reaches the deployment job. TG_RS_DEPLOY_KEY is a dedicated Ed25519 key restricted by a forced SSH command. Pin the host key in deploy/known_hosts from a trusted connection. The installer verifies the digest, swaps the active symlink, checks readiness and reverts on failure. It cannot apply schema or infrastructure changes. Review new migrations separately, back up the data, migrate as tg_owner and reapply deploy/grants.sql before deploying a dependent binary.
 
-The bootstrap script assumes a fresh Ubuntu 26.04 host with no existing slapd installation. Provision PostgreSQL 18 with [pg-vm](https://github.com/OpenProjectX/pg-vm) first. Install nginx, curl, Certbot, Python 3 and OpenSSL, obtain the certificate for the hostname and disable the default nginx site. Stage this directory, deploy/grants.sql, deploy/tg-rs.service, deploy/tg-rs-ci-install, the trusted binary named tg-rs, the [private R2 settings](../r2/README.md) as r2.env and the deployment public key named tg-rs-ci.pub in /root/tg-rs-bootstrap. Run bootstrap with the expected binary SHA-256 as its only argument. It sets up the local directory, migrations and runtime. Apply nginx-vm afterwards as described above. Keep the directory service and file configuration in sync with CI verification.
+The bootstrap script assumes a fresh Ubuntu 26.04 host with no existing slapd installation. Provision PostgreSQL 18 with [pg-vm](https://github.com/OpenProjectX/pg-vm) first. Install nginx, curl, Certbot, Python 3 and OpenSSL, obtain the certificate for the hostname and disable the default nginx site. Stage this directory, deploy/grants.sql, deploy/tg-rs.service, deploy/tg-rs-ci-install, the trusted binary named tg-rs, the [private R2 settings](../r2/README.md) as r2.env and the deployment public key named tg-rs-ci.pub in /root/tg-rs-bootstrap. Run bootstrap with the expected binary SHA-256 as its only argument. It sets up the local directory, migrations and runtime. Apply nginx-vm and dispatch the site workflow afterwards. Keep the directory service and file configuration in sync with CI verification.
 
 See the [operations runbook](../../docs/operations.md).
 
@@ -85,6 +86,6 @@ The organization_policy table controls group creation per issuer. Only the opera
 
 Apply migration 13 and the current grants before rolling out the IM binary. Place the verified Linux AMD64 ntfy 2.39.0 archive from `tests/prepare-ntfy.sh`, `ntfy-config`, `install-ntfy` and `tg-ntfy.service` together in a root-only staging directory. Install python3-bcrypt and run `./install-ntfy` as root. The installer verifies the archive digest, provisions a private dynamic systemd user, creates a restricted token for work-* topics, and loads the two private configuration files through systemd. Never commit these files. Back them up with the other server secrets.
 
-Use the nginx location from nginx.conf for /v1/push/ntfy. Keep buffering disabled with an upstream idle timeout longer than the broker heartbeat. Apply the reviewed site through nginx-vm and restart tg-rs if its configuration changed. Check `systemctl is-active tg-ntfy tg-rs`, the broker health URL at http://127.0.0.1:18083/v1/health, and HTTP 401 for unauthenticated GET /v1/push/ntfy. No external broker port is required. Both broker reads and writes require authentication. The service can only connect to loopback.
+Use the nginx location from nginx.conf for /v1/push/ntfy. Keep buffering disabled with an upstream idle timeout longer than the broker heartbeat. Deploy the site through the Nginx workflow and restart tg-rs if its configuration changed. Check `systemctl is-active tg-ntfy tg-rs`, the broker health URL at http://127.0.0.1:18083/v1/health, and HTTP 401 for unauthenticated GET /v1/push/ntfy. No external broker port is required. Both broker reads and writes require authentication. The service can only connect to loopback.
 
 For separate hosts configure TG_NTFY_URL to a shared private HTTPS ntfy origin and TG_NTFY_TOKEN to the scoped token. Set a keepalive interval below 65 seconds. There is a limit of 4096 active subscriptions per Rust process. A broker failure delays wake-ups, while the chat timeline and live polling continue. Inspect overdue push_devices.due by provider and avoid logging tokens or topics. To rotate the token, provision a replacement in the broker, update all Rust processes, verify delivery and remove the old token.
