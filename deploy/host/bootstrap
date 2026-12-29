@@ -26,11 +26,7 @@ ENV
 cat /opt/pg-vm/tg.env ldap.env >>/etc/tg-rs/server.env
 ./enable-roster
 if test -e r2.env; then install -m600 r2.env /etc/tg-rs/r2.env; fi
-install -m644 nginx.conf /etc/nginx/sites-available/tg-rs
-ln -s ../sites-available/tg-rs /etc/nginx/sites-enabled/tg-rs
-nginx -t
-printf '%s\n' '#!/bin/sh' 'if [ "$RENEWED_LINEAGE" = /etc/letsencrypt/live/tg.openprojectx.org ]; then systemctl reload nginx; fi' >/etc/letsencrypt/renewal-hooks/deploy/tg-rs
-chmod 755 /etc/letsencrypt/renewal-hooks/deploy/tg-rs
+# nginx-vm provisions the site and Certbot hook after the app is ready.
 systemctl daemon-reload
-systemctl enable --now tg-rs nginx
+systemctl enable --now tg-rs
 printf '\nrestrict,command="/usr/local/sbin/tg-rs-ci-install" %s\n' "$(cat tg-rs-ci.pub)" >>/root/.ssh/authorized_keys
