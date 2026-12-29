@@ -4,6 +4,9 @@ set -euo pipefail
 cd /root/tg-rs-bootstrap
 test ! -e /etc/tg-rs/server.env
 test ! -e /etc/default/slapd
+systemctl is-active --quiet patroni
+test -s /opt/pg-vm/tg.env
+cmp database.yml /opt/pg-vm/apps/tg.yml
 echo "$1  tg-rs" | sha256sum -c -
 ssh-keygen -lf tg-rs-ci.pub
 install -d -m755 /opt/tg-rs/releases/bootstrap
@@ -14,24 +17,13 @@ install -m700 tg-staff /usr/local/sbin/
 ./install-openldap
 install -m644 tg-rs.service /etc/systemd/system/
 install -d -m700 /etc/tg-rs
-useradd -r -M -U -s /usr/sbin/nologin tg_owner
 umask 077
-runtime=$(openssl rand -hex 32)
-runuser -u postgres -- psql -v ON_ERROR_STOP=1 <<SQL
-CREATE ROLE tg_owner LOGIN;
-CREATE ROLE tg_runtime LOGIN PASSWORD '$runtime';
-CREATE DATABASE tg OWNER tg_owner;
-REVOKE CONNECT ON DATABASE tg FROM PUBLIC;
-GRANT CONNECT,TEMP ON DATABASE tg TO tg_runtime;
-SQL
-runuser -u tg_owner -- env DATABASE_URL='postgresql:///tg?host=/var/run/postgresql&user=tg_owner' /opt/tg-rs/current/tg-rs migrate
-runuser -u tg_owner -- psql -d tg -v ON_ERROR_STOP=1 <grants.sql
+./migrate /opt/tg-rs/current/tg-rs grants.sql
 cat >/etc/tg-rs/server.env <<ENV
 TG_BIND=127.0.0.1:18082
-DATABASE_URL=postgres://tg_runtime:$runtime@127.0.0.1/tg
 TG_MASTER_KEY=$(openssl rand -hex 32)
 ENV
-cat ldap.env >>/etc/tg-rs/server.env
+cat /opt/pg-vm/tg.env ldap.env >>/etc/tg-rs/server.env
 ./enable-roster
 if test -e r2.env; then install -m600 r2.env /etc/tg-rs/r2.env; fi
 install -m644 nginx.conf /etc/nginx/sites-available/tg-rs

@@ -1,7 +1,7 @@
 [Unit]
 Description=tg-rs messaging server
-After=network-online.target postgresql.service slapd.service
-Wants=network-online.target slapd.service
+After=network-online.target patroni.service slapd.service
+Wants=network-online.target patroni.service slapd.service
 
 [Service]
 Type=simple

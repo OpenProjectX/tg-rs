@@ -1,0 +1,19 @@
+#!/bin/bash
+# Trusted operator only. The CI installer has no schema or owner privileges.
+set -euo pipefail
+test "$(id -u)" = 0
+exec 9>/run/lock/tg-rs-install.lock
+flock -w 90 9
+binary=$(realpath "${1:-/opt/tg-rs/current/tg-rs}")
+grants=$(realpath "${2:-$(dirname "$0")/../grants.sql}")
+test -x "$binary"
+test -s "$grants"
+systemctl is-active --quiet patroni
+id tg_owner >/dev/null 2>&1 || useradd -r -M -U -s /usr/sbin/nologin tg_owner
+cd /
+runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -d postgres <<'SQL'
+REVOKE CONNECT ON DATABASE tg FROM PUBLIC;
+GRANT CONNECT, TEMP ON DATABASE tg TO tg_runtime;
+SQL
+runuser -u tg_owner -- env DATABASE_URL='postgresql:///tg?host=/var/run/postgresql&user=tg_owner' "$binary" migrate
+runuser -u tg_owner -- psql -X -d tg -1 -v ON_ERROR_STOP=1 < "$grants"

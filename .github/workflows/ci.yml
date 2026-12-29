@@ -21,6 +21,7 @@ jobs:
           bash -n deploy/host/install-openldap
           bash -n deploy/host/enable-roster
           bash -n deploy/host/bootstrap
+          bash -n deploy/host/migrate
       - uses: OpenProjectX/jenkins-pipelines@3a152f2fb9ca5c8d7930a90fd50b5e3980c16533
         with:
           plugins-file: .jenkins/plugins.txt
