@@ -1,0 +1,23 @@
+[Unit]
+Description=Private ntfy wake-ups for OpenProjectX
+After=network.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=community-ntfy
+LoadCredential=ntfy.yml:/etc/tg-community/ntfy.yml
+ExecStart=/usr/local/lib/tg-ntfy/ntfy serve --config %d/ntfy.yml
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=yes
+ProtectHome=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+LimitNOFILE=32768
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,33 @@
+[Unit]
+Description=OpenProjectX community
+After=network-online.target patroni.service community-ntfy.service
+Wants=network-online.target patroni.service community-ntfy.service
+
+[Service]
+Type=simple
+DynamicUser=yes
+User=tg-community
+EnvironmentFile=/etc/tg-community/ntfy.env
+EnvironmentFile=-/etc/tg-community/delivery.env
+EnvironmentFile=-/etc/tg-community/r2.env
+EnvironmentFile=/etc/tg-community/server.env
+ExecStart=/opt/tg-community/current/tg-rs serve
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+LimitNOFILE=32768
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

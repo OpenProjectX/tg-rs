@@ -1,0 +1,45 @@
+#!/bin/bash
+# Provision a new role pair and database on the existing pg-vm host.
+set -euo pipefail
+umask 077
+cd /opt/pg-vm
+install -d -m700 /etc/tg-community
+psql_admin() { runuser -u postgres -- psql -XAt -v ON_ERROR_STOP=1 -d postgres "$@"; }
+if [[ ! -f /etc/tg-community/server.env ]]; then
+    test "$(psql_admin -c "select count(*) from pg_roles where rolname in ('community_owner','community_runtime')")" = 0
+    test "$(psql_admin -c "select count(*) from pg_database where datname='community'")" = 0
+    pw=$(openssl rand -hex 32)
+    cat > /etc/tg-community/server.env <<ENV
+TG_PROFILE=community
+TG_BIND=127.0.0.1:18084
+TG_REUSE_PORT=1
+TG_MASTER_KEY=$(openssl rand -hex 32)
+DATABASE_URL=postgres://community_runtime:$pw@127.0.0.1/community
+ENV
+    psql_admin <<SQL
+CREATE ROLE community_owner LOGIN;
+SET password_encryption='scram-sha-256';
+CREATE ROLE community_runtime LOGIN CONNECTION LIMIT 80 PASSWORD '$pw';
+CREATE DATABASE community OWNER community_owner;
+REVOKE ALL ON DATABASE community FROM PUBLIC;
+GRANT CONNECT,TEMP ON DATABASE community TO community_runtime;
+SQL
+    unset pw
+fi
+id community_owner >/dev/null 2>&1 || useradd -r -M -U -s /usr/sbin/nologin community_owner
+test "$(psql_admin -c "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname='community'")" = community_owner
+hba=$(psql_admin -c 'show hba_file')
+test "$hba" = /pg/data/pg_hba.conf
+if ! grep -qE '^local +community +community_owner ' "$hba"; then
+    cp -a "$hba" /root/pg-hba.before-community
+    { printf '%s\n' 'local community community_owner peer' 'host community community_runtime 127.0.0.1/32 scram-sha-256'; cat "$hba"; } >"$hba.community"
+    chown postgres:postgres "$hba.community"
+    mv "$hba.community" "$hba"
+    if [[ $(psql_admin -c 'SELECT count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL') != 0 ]]; then
+        cp -a /root/pg-hba.before-community "$hba"
+        exit 1
+    fi
+    psql_admin -c 'SELECT pg_reload_conf()'
+fi
+sleep 1
+runuser -u community_owner -- psql -XAt -d community -c 'SELECT current_user'

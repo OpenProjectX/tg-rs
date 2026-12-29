@@ -1,0 +1,52 @@
+#!/bin/bash
+# Run from a reviewed deployment tree as root. Pin the exact already-tested tg-rs binary.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+root=/opt/tg-community
+binary=$(realpath /opt/tg-rs/current/tg-rs)
+[[ $binary =~ ^/opt/tg-rs/releases/gha-[0-9a-f]{40}-[0-9a-f]{12}/tg-rs$ ]]
+release=$(basename "$(dirname "$binary")")
+test "${release: -12}" = "$(sha256sum "$binary" | cut -c1-12)"
+install -d -m755 "$root" "$root/releases" "$root/releases/$release"
+if ! test -e "$root/releases/$release/tg-rs"; then
+    install -m755 "$binary" "$root/releases/$release/tg-rs"
+fi
+cmp "$binary" "$root/releases/$release/tg-rs"
+runuser -u community_owner -- env DATABASE_URL='postgresql:///community?host=/var/run/postgresql&user=community_owner' "$root/releases/$release/tg-rs" migrate
+sed 's/\btg_runtime\b/community_runtime/g' ../grants.sql | runuser -u community_owner -- psql -X -d community -1 -v ON_ERROR_STOP=1
+if ! test -s /etc/tg-community/ntfy.env; then
+    generator=$PWD/ntfy-config
+    (cd /etc/tg-community; NTFY_BIN=/usr/local/lib/tg-ntfy/ntfy bash "$generator")
+fi
+install -m644 community-ntfy.service tg-community@.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now community-ntfy
+curl -fsS --max-time 3 --retry 4 --retry-connrefused http://127.0.0.1:18085/v1/health
+previous=$(readlink -f "$root/current" || true)
+activate() {
+    ln -s "$1" "$root/next"
+    mv -Tf "$root/next" "$root/current"
+}
+roll() {
+    local unit pid
+    for unit in tg-community@1 tg-community@2; do
+        systemctl enable "$unit" || return 1
+        systemctl restart "$unit" || return 1
+        pid=$(systemctl show -p MainPID --value "$unit")
+        test "$pid" -gt 0 || return 1
+        for i in {1..40}; do
+            if curl -fsS --max-time 3 http://127.0.0.1:18084/metrics 2>/dev/null | grep -Fx "tg_process_id $pid"; then break;fi
+            sleep .5
+        done
+        test "$i" -lt 40 || return 1
+        curl -fsS --max-time 3 http://127.0.0.1:18084/ready || return 1
+    done
+}
+activate "$root/releases/$release"
+if ! roll;then
+    if test -x "$previous/tg-rs"; then activate "$previous"; roll;fi
+    exit 1
+fi
+curl -fsS http://127.0.0.1:18084/.well-known/openprojectx |
+    python3 -c 'import sys,json; d=json.load(sys.stdin); assert d["auth"]==d["profile"]=="community" and d["email_code"] and not d["capabilities"]["directory"]'

@@ -1,0 +1,20 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+name=tg-community
+site=/etc/nginx/sites-available/$name
+hook=/etc/letsencrypt/renewal-hooks/deploy/$name
+test -s /etc/letsencrypt/live/community.openprojectx.org/fullchain.pem
+cat >"$hook" <<'HOOK'
+#!/bin/sh
+if [ "$RENEWED_LINEAGE" = /etc/letsencrypt/live/community.openprojectx.org ]; then nginx -t && systemctl reload nginx; fi
+HOOK
+chmod 755 "$hook"
+if [[ -f $site ]]; then cp -a "$site" "$site.prev"; fi
+install -m644 nginx.conf "$site"
+if ! test -L "/etc/nginx/sites-enabled/$name"; then ln -s "$site" "/etc/nginx/sites-enabled/$name"; fi
+if ! nginx -t || ! systemctl reload nginx; then
+    if [[ -f $site.prev ]]; then mv "$site.prev" "$site"; else unlink "/etc/nginx/sites-enabled/$name"; fi
+    nginx -t && systemctl reload nginx
+    exit 1
+fi

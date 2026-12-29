@@ -1,0 +1,24 @@
+#!/bin/bash
+set -euo pipefail
+for origin in community tg; do
+  url=https://$origin.openprojectx.org
+  req=(curl -sS --max-time 12 --retry 2)
+  "${req[@]}" -f "$url/.well-known/openprojectx" | python3 -c '
+import json, sys
+d=json.load(sys.stdin)
+community=sys.argv[1]=="community"
+assert d["profile"]==("community" if community else "enterprise")
+assert d["auth"]==("community" if community else "ldap")
+assert d["capabilities"]["contacts"]==community
+assert d["capabilities"]["directory"]!=community
+assert d["email_code"]==community
+assert d["capabilities"]["ntfy"]
+' "$origin"
+  blocked=(/ready /metrics /v1/session /)
+  if [[ $origin == community ]];then blocked+=(/v1/session/ldap);else blocked+=(/v1/session/community /v1/session/code /v1/session/verify);fi
+  for path in "${blocked[@]}"; do
+    [[ $("${req[@]}" -o /dev/null -w '%{http_code}' "$url$path") == 404 ]]
+  done
+  [[ $("${req[@]}" -o /dev/null -w '%{http_code}' "$url/v1/dialogs") == 401 ]]
+  echo "$origin discovery, protected routes and login boundaries passed"
+done

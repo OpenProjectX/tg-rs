@@ -1,0 +1,32 @@
+#!/bin/bash
+# Generate a private broker and matching runtime credential in an empty directory.
+set -euo pipefail
+umask 077
+test ! -e ntfy.yml && test ! -e ntfy.env || exit 1
+ntfy=${NTFY_BIN:-ntfy}
+token=$("$ntfy" token generate)
+[[ $token =~ ^tk_[A-Za-z0-9]{29,64}$ ]]
+hash=$(/usr/bin/python3 -c 'import bcrypt,secrets; print(bcrypt.hashpw(secrets.token_bytes(32),bcrypt.gensalt(prefix=b"2a")).decode())')
+[[ $hash == '$2'* ]]
+cat >ntfy.yml <<YAML
+listen-http: "127.0.0.1:${NTFY_PORT:-18085}"
+web-root: disable
+cache-duration: "0s"
+keepalive-interval: "20s"
+auth-file: "${NTFY_STATE:-/var/lib/community-ntfy}/users.db"
+auth-default-access: deny-all
+auth-users:
+  - 'messenger:$hash:user'
+auth-access:
+  - 'messenger:work-*:rw'
+auth-tokens:
+  - 'messenger:$token'
+visitor-subscription-limit: 8192
+visitor-request-limit-exempt-hosts: "127.0.0.1"
+global-topic-limit: 65536
+log-level: warn
+YAML
+cat >ntfy.env <<ENV
+TG_NTFY_URL=http://127.0.0.1:${NTFY_PORT:-18085}
+TG_NTFY_TOKEN=$token
+ENV
