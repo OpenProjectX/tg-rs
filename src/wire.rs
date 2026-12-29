@@ -110,6 +110,10 @@ pub async fn handle(
         let body = decrypt(&key, &frame)?;
         let req = long(&body[16..]);
         let seq = int(&body[24..]);
+        let ping = matches!(
+            (int(&body[32..]) as u32, body.len()),
+            (0x7abe77ec, 44) | (0xf3427b8c, 48)
+        );
         let age = now() - (req >> 32);
         if long(&body) != d.salt
             || long(&body[8..]) != d.session_id
@@ -117,8 +121,9 @@ pub async fn handle(
             || req & 3 != 0
             || req as u32 == 0
             || !(-30..=300).contains(&age)
-            || seq <= d.last_seq
-            || seq % 2 != 1
+            || seq < 0
+            || seq < d.last_seq
+            || (!ping && (seq == d.last_seq || seq % 2 != 1))
         {
             return Err(Error::Denied);
         }
@@ -131,30 +136,52 @@ pub async fn handle(
             wait = false;
             continue;
         }
-        let result = rpc::dispatch(&mut tx, d.owner_id, kid, d.api_layer, &body[32..]).await;
-        let bytes = match result {
-            Ok(v) => v,
-            Err(Error::Rpc(code, msg)) => rpc::error(code, msg),
-            Err(Error::Bad) => rpc::error(400, "INPUT_INVALID"),
-            Err(e) => return Err(e),
-        };
         let id = message_id(d.last_response)?;
         let mut data = body[..16].to_vec();
         data.extend(id.to_le_bytes());
-        data.extend((2 * d.response_count + 1).to_le_bytes());
-        data.extend((12 + bytes.len() as i32).to_le_bytes());
-        data.extend(0xf35c6d01u32.to_le_bytes()); // rpc_result
-        data.extend(req.to_le_bytes());
-        data.extend(bytes);
+        if ping {
+            // Pong is a service message, outside rpc_result and the content counter.
+            data.extend((2 * d.response_count).to_le_bytes());
+            data.extend(20i32.to_le_bytes());
+            data.extend(0x347773c5u32.to_le_bytes());
+            data.extend(req.to_le_bytes());
+            data.extend(&body[36..44]);
+        } else {
+            // Commit the receipt even for a typed RPC error, never partial effects.
+            use sqlx::Acquire;
+            let mut op = tx.begin().await?;
+            let result = rpc::dispatch(&mut op, d.owner_id, kid, d.api_layer, &body[32..]).await;
+            let bytes = match result {
+                Ok(v) => {
+                    op.commit().await?;
+                    v
+                }
+                Err(Error::Rpc(code, msg)) => {
+                    op.rollback().await?;
+                    rpc::error(code, msg)
+                }
+                Err(Error::Bad) => {
+                    op.rollback().await?;
+                    rpc::error(400, "INPUT_INVALID")
+                }
+                Err(e) => return Err(e),
+            };
+            data.extend((2 * d.response_count + 1).to_le_bytes());
+            data.extend((12 + bytes.len() as i32).to_le_bytes());
+            data.extend(0xf35c6d01u32.to_le_bytes());
+            data.extend(req.to_le_bytes());
+            data.extend(bytes);
+        }
         // RPC effects, replay protection and response sequence advance together.
         sqlx::query(
             "UPDATE devices SET last_request=$2,last_seq=$3,last_response=$4,
-            response_count=response_count+1 WHERE key_id=$1",
+            response_count=response_count+$5 WHERE key_id=$1",
         )
         .bind(kid)
         .bind(req)
         .bind(seq)
         .bind(id)
+        .bind(i32::from(!ping))
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;

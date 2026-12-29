@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export DATABASE_URL TG_MASTER_KEY TG_LOCAL_ONLY=1
 password=$(openssl rand -hex 24)
-cid=$(docker run --rm -d -p 127.0.0.1::5432 -e POSTGRES_PASSWORD="$password" postgres:17-alpine)
+cid=$(docker run --rm -d -p 127.0.0.1::5432 -e POSTGRES_PASSWORD="$password" postgres:18-alpine)
 trap 'docker stop "$cid" >/dev/null' EXIT
 DATABASE_URL="postgres://postgres:$password@$(docker port "$cid" 5432/tcp)/postgres"
 TG_MASTER_KEY=$(openssl rand -hex 32)
@@ -21,7 +21,9 @@ export TG_OPERATOR_URL="$DATABASE_URL"
 DATABASE_URL="postgres://tg_runtime:$runtime_password@$(docker port "$cid" 5432/tcp)/postgres"
 PYTHONPATH=client python3 tests/e2e.py
 PYTHONPATH=client python3 tests/actions.py
+PYTHONPATH=client python3 tests/registration.py
 PYTHONPATH=client python3 tests/burst.py
+PYTHONPATH=client python3 tests/rolling.py
 TG_TEST_POSTGRES="$cid" PYTHONPATH=client python3 tests/profiles.py
 if [[ -n "${NTFY_BIN:-}" ]]; then
     PYTHONPATH=client python3 tests/ntfy.py

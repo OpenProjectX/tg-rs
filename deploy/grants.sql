@@ -21,3 +21,7 @@ GRANT SELECT,INSERT,UPDATE,DELETE ON push_devices TO tg_runtime;
 GRANT SELECT ON community_keys TO tg_runtime;
 GRANT SELECT,INSERT,DELETE ON personal_contacts TO tg_runtime;
 GRANT SELECT,INSERT ON team_spaces TO tg_runtime;
+GRANT DELETE, UPDATE(manager) ON members TO tg_runtime;
+GRANT SELECT,INSERT,UPDATE,DELETE ON registration,thread_state TO tg_runtime;
+GRANT SELECT,INSERT ON deletions TO tg_runtime;
+GRANT SELECT ON live_inbox,live_delivery,visible_posts TO tg_runtime;

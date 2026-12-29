@@ -159,7 +159,7 @@ def services():
             )
         )
         pg = stack.enter_context(
-            container("postgres:17-alpine", 5432).with_env(
+            container("postgres:18-alpine", 5432).with_env(
                 "POSTGRES_PASSWORD", password
             )
         )

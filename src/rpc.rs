@@ -64,7 +64,7 @@ impl Output {
             &[],
             &[],
             if difference {
-                Page::Changes
+                Page::Changes(&[])
             } else {
                 Page::History
             },
@@ -146,42 +146,58 @@ impl Output {
         match page {
             Page::History => self.vector(0),
             Page::Dialogs => {}
-            Page::Changes => {
+            Page::Changes(deleted) => {
                 self.vector(0);
-                self.vector(receipts.len() + changes.len());
-                let mut changes = changes.iter().peekable();
-                for r in receipts {
-                    while changes.peek().is_some_and(|c| c.change_pts < Some(r.pts)) {
-                        let row = changes.next().unwrap();
-                        self.update(me, row);
-                        users.insert(
-                            if row.peer < 0 { row.sender } else { row.peer },
-                            row.display_name.clone(),
-                        );
-                    }
-                    if r.outgoing {
-                        self.put(0x2f2f21bfu32)
-                    } else {
-                        self.put(0x9e84bc99u32);
-                        self.put(0i32)
-                    }
-                    self.peer(r.peer);
-                    self.put(r.through_id);
-                    if !r.outgoing {
-                        self.put(r.unread)
-                    }
-                    self.put(r.pts);
-                    self.put(1i32);
-                    if r.peer > 0 {
-                        users.insert(r.peer, r.display_name.clone());
-                    }
+                enum Event<'a> {
+                    Read(&'a Receipt),
+                    Edit(&'a Message),
+                    Delete(i32),
                 }
-                for row in changes {
-                    self.update(me, row);
-                    users.insert(
-                        if row.peer < 0 { row.sender } else { row.peer },
-                        row.display_name.clone(),
-                    );
+                let mut events = Vec::with_capacity(receipts.len() + changes.len() + deleted.len());
+                events.extend(receipts.iter().map(|r| (r.pts, Event::Read(r))));
+                events.extend(
+                    changes
+                        .iter()
+                        .map(|r| (r.change_pts.unwrap_or_default(), Event::Edit(r))),
+                );
+                events.extend(deleted.iter().map(|&(pts, id)| (pts, Event::Delete(id))));
+                events.sort_by_key(|e| e.0);
+                self.vector(events.len());
+                for (pts, event) in events {
+                    match event {
+                        Event::Delete(id) => {
+                            self.put(t::UpdateDeleteMessages::CONSTRUCTOR_ID);
+                            self.vector(1);
+                            self.put(id);
+                            self.put(pts);
+                            self.put(1i32);
+                        }
+                        Event::Read(r) => {
+                            if r.outgoing {
+                                self.put(0x2f2f21bfu32)
+                            } else {
+                                self.put(0x9e84bc99u32);
+                                self.put(0i32)
+                            }
+                            self.peer(r.peer);
+                            self.put(r.through_id);
+                            if !r.outgoing {
+                                self.put(r.unread)
+                            }
+                            self.put(r.pts);
+                            self.put(1i32);
+                            if r.peer > 0 {
+                                users.insert(r.peer, r.display_name.clone());
+                            }
+                        }
+                        Event::Edit(row) => {
+                            self.update(me, row);
+                            users.insert(
+                                if row.peer < 0 { row.sender } else { row.peer },
+                                row.display_name.clone(),
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -244,10 +260,10 @@ fn peer(p: tl::enums::InputPeer, me: i64) -> Result<i64> {
     }
 }
 
-enum Page {
+enum Page<'a> {
     History,
     Dialogs,
-    Changes,
+    Changes(&'a [(i32, i32)]),
 }
 #[derive(sqlx::FromRow)]
 struct Receipt {
@@ -320,7 +336,7 @@ async fn unread_at(db: &mut PgConnection, me: i64, pts: i32) -> Result<i32> {
  SELECT peer,max(through_id) AS last_read FROM read_updates
  WHERE owner_id=$1 AND NOT outgoing AND pts<=$2 GROUP BY peer)
  SELECT ((SELECT count(*) FROM timeline g WHERE owner_id=$1 AND peer<0 AND sender<>$1 AND pts<=$2
- AND pts>coalesce((SELECT max(through_id) FROM group_reads WHERE owner_id=$1 AND room=-g.peer AND pts<=$2),0)) + count(*))::integer FROM inbox i LEFT JOIN markers m USING(peer)
+ AND pts>coalesce((SELECT max(through_id) FROM group_reads WHERE owner_id=$1 AND room=-g.peer AND pts<=$2),0)) + count(*))::integer FROM live_inbox i LEFT JOIN markers m USING(peer)
  WHERE i.owner_id=$1 AND i.sender<>$1 AND i.sender=i.peer AND i.pts<= $2 AND i.pts>coalesce(m.last_read,0)",
     )
     .bind(me)
@@ -338,11 +354,11 @@ async fn dialog_rows(
     out.vector(rows.len());
     let peers: Vec<i64> = rows.iter().map(|r| r.peer).collect();
     let states:Vec<(i32,i32,i32)>=sqlx::query_as(
-               "SELECT CASE WHEN p.id<0 THEN coalesce((SELECT pts FROM group_delivery WHERE owner_id=$1 AND room=-p.id AND post_id=r.through_id),0) ELSE coalesce(r.through_id,0) END,
-                 coalesce((SELECT i.pts FROM inbox i JOIN inbox other USING(sender,random_id)
+               "SELECT CASE WHEN p.id<0 THEN coalesce((SELECT pts FROM live_delivery WHERE owner_id=$1 AND room=-p.id AND post_id=r.through_id),0) ELSE coalesce(r.through_id,0) END,
+                 coalesce((SELECT i.pts FROM live_inbox i JOIN inbox other USING(sender,random_id)
                      WHERE other.owner_id=p.id AND other.pts=o.through_id AND i.owner_id=$1),0),
-                 CASE WHEN p.id<0 THEN (SELECT count(*)::int FROM posts WHERE room=-p.id AND sender<>$1 AND id>coalesce(r.through_id,0))
-                 ELSE (SELECT count(*)::int FROM inbox i WHERE i.owner_id=$1 AND i.peer=p.id AND i.sender<>$1 AND i.sender=p.id AND i.pts>coalesce(r.through_id,0)) END
+                 CASE WHEN p.id<0 THEN (SELECT count(*)::int FROM visible_posts WHERE viewer=$1 AND room=-p.id AND sender<>$1 AND id>coalesce(r.through_id,0))
+                 ELSE (SELECT count(*)::int FROM live_inbox i WHERE i.owner_id=$1 AND i.peer=p.id AND i.sender<>$1 AND i.sender=p.id AND i.pts>coalesce(r.through_id,0)) END
                 FROM unnest($2::bigint[]) WITH ORDINALITY p(id,n)
                 LEFT JOIN receipts r ON r.owner_id=$1 AND r.peer=p.id
                 LEFT JOIN receipts o ON o.owner_id=p.id AND o.peer=$1 ORDER BY p.n")
@@ -539,6 +555,16 @@ pub async fn dispatch(
                     .collect(),
             );
         }
+        f::messages::DeleteMessages::CONSTRUCTOR_ID => {
+            if word(data, 4)? > 1 || !(1..=100).contains(&word(data, 12)?) {
+                return Err(Error::Bad);
+            }
+            let req: f::messages::DeleteMessages = parse(data)?;
+            let (pts, count) = delete_messages(db, me, req.id, req.revoke).await?;
+            out.put(t::messages::AffectedMessages::CONSTRUCTOR_ID);
+            out.put(pts);
+            out.put(count);
+        }
         f::messages::ReadHistory::CONSTRUCTOR_ID => {
             peer_size(word(data, 4)?)?;
             let req: f::messages::ReadHistory = parse(data)?;
@@ -556,7 +582,7 @@ pub async fn dispatch(
                 return Ok(out.0);
             }
             if to < 0 {
-                let post:i32=sqlx::query_scalar("SELECT post_id FROM group_delivery WHERE owner_id=$1 AND room=-($2::bigint) AND ($3=0 OR pts<=$3) ORDER BY pts DESC LIMIT 1")
+                let post:i32=sqlx::query_scalar("SELECT post_id FROM live_delivery WHERE owner_id=$1 AND room=-($2::bigint) AND ($3=0 OR pts<=$3) ORDER BY pts DESC LIMIT 1")
                 .bind(me).bind(to).bind(req.max_id).fetch_optional(&mut *db).await?.ok_or(Error::Bad)?;
                 let (pts, count) = crate::workspace::read(db, me, to, post).await?;
                 out.put(t::messages::AffectedMessages::CONSTRUCTOR_ID);
@@ -565,7 +591,7 @@ pub async fn dispatch(
                 return Ok(out.0);
             }
             let through: Option<i32> = sqlx::query_scalar(
-                "SELECT max(pts) FROM inbox WHERE owner_id=$1 AND peer=$2 AND ($3=0 OR pts<=$3)",
+                "SELECT max(pts) FROM live_inbox WHERE owner_id=$1 AND peer=$2 AND ($3=0 OR pts<=$3)",
             )
             .bind(me)
             .bind(to)
@@ -826,7 +852,7 @@ pub async fn dispatch(
                         .await?;
                 let receipts:Vec<Receipt>=sqlx::query_as(
                     "SELECT r.peer,a.display_name,r.pts,r.outgoing,r.through_id,
-                     (SELECT count(*)::int FROM inbox i WHERE i.owner_id=$1 AND i.peer=r.peer AND i.sender<>$1 AND i.sender=r.peer AND i.pts>r.through_id AND i.pts<=r.pts) unread
+                     (SELECT count(*)::int FROM live_inbox i WHERE i.owner_id=$1 AND i.peer=r.peer AND i.sender<>$1 AND i.sender=r.peer AND i.pts>r.through_id AND i.pts<=r.pts) unread
                      FROM read_updates r JOIN accounts a ON r.peer=a.id WHERE r.owner_id=$1 AND r.pts>$2 AND r.pts<=$3 UNION ALL
                      SELECT -g.room,rm.title,g.pts,false,g.through_id,(SELECT count(*)::int FROM timeline WHERE owner_id=$1 AND peer=-g.room AND sender<>$1 AND pts>g.through_id AND pts<=g.pts)
                      FROM group_reads g JOIN rooms rm ON rm.id=g.room WHERE g.owner_id=$1 AND g.pts>$2 AND g.pts<=$3 ORDER BY 3")
@@ -844,7 +870,15 @@ pub async fn dispatch(
                     out.put(0i32);
                 }
                 let changes = changed(db, me, req.pts, end).await?;
-                out.page(me, &rows, &receipts, &changes, Page::Changes);
+                let deleted: Vec<(i32, i32)> = sqlx::query_as(
+                    "SELECT pts,message_id FROM deletions WHERE owner_id=$1 AND pts>$2 AND pts<=$3",
+                )
+                .bind(me)
+                .bind(req.pts)
+                .bind(end)
+                .fetch_all(&mut *db)
+                .await?;
+                out.page(me, &rows, &receipts, &changes, Page::Changes(&deleted));
                 out.state(end, unread_at(db, me, end).await?);
             }
         }
@@ -921,7 +955,7 @@ pub async fn send(
     let target: Option<(i64, i64)> = if let Some(id) = reply {
         Some(
             sqlx::query_as(
-                "SELECT sender,random_id FROM inbox WHERE owner_id=$1 AND peer=$2 AND pts=$3",
+                "SELECT sender,random_id FROM live_inbox WHERE owner_id=$1 AND peer=$2 AND pts=$3",
             )
             .bind(me)
             .bind(to)
@@ -1056,12 +1090,12 @@ async fn mutate(db: &mut PgConnection, me: i64, data: &[u8]) -> Result<Vec<u8>> 
     };
     let pts = if to < 0 {
         let room = -to;
-        let (post,sender):(i32,i64)=sqlx::query_as("SELECT p.id,p.sender FROM posts p JOIN group_delivery g ON g.room=p.room AND g.post_id=p.id JOIN members b ON b.room=p.room AND b.member=g.owner_id WHERE g.owner_id=$1 AND g.pts=$2 AND p.room=$3 FOR UPDATE OF p")
+        let (post,sender):(i32,i64)=sqlx::query_as("SELECT p.id,p.sender FROM posts p JOIN live_delivery g ON g.room=p.room AND g.post_id=p.id JOIN members b ON b.room=p.room AND b.member=g.owner_id WHERE g.owner_id=$1 AND g.pts=$2 AND p.room=$3 FOR UPDATE OF p")
             .bind(me).bind(id).bind(room).fetch_optional(&mut *db).await?.ok_or(Error::Bad)?;
         if edit && sender != me {
             return Err(Error::Rpc(403, "MESSAGE_AUTHOR_REQUIRED"));
         }
-        let members:Vec<i64>=sqlx::query_scalar("SELECT a.id FROM accounts a JOIN members m ON m.member=a.id JOIN group_delivery g ON g.owner_id=a.id AND g.room=m.room WHERE m.room=$1 AND g.post_id=$2 AND a.enabled AND a.directory_active ORDER BY a.id FOR UPDATE OF a")
+        let members:Vec<i64>=sqlx::query_scalar("SELECT a.id FROM accounts a JOIN members m ON m.member=a.id JOIN live_delivery g ON g.owner_id=a.id AND g.room=m.room WHERE m.room=$1 AND g.post_id=$2 AND a.enabled AND a.directory_active ORDER BY a.id FOR UPDATE OF a")
         .bind(room).bind(post).fetch_all(&mut *db).await?;
         if !members.contains(&me) {
             return Err(Error::Bad);
@@ -1091,7 +1125,7 @@ async fn mutate(db: &mut PgConnection, me: i64, data: &[u8]) -> Result<Vec<u8>> 
             return Err(Error::Bad);
         }
         let (sender, random): (i64, i64) = sqlx::query_as(
-            "SELECT sender,random_id FROM inbox WHERE owner_id=$1 AND peer=$2 AND pts=$3",
+            "SELECT sender,random_id FROM live_inbox WHERE owner_id=$1 AND peer=$2 AND pts=$3",
         )
         .bind(me)
         .bind(to)
@@ -1142,6 +1176,42 @@ async fn mutate(db: &mut PgConnection, me: i64, data: &[u8]) -> Result<Vec<u8>> 
     out.put(0i32);
     Ok(out.0)
 }
+/// Translate viewer-local IDs to each recipient's IDs before advancing their cursor.
+/// Local deletion hides only this account's copy. Only authors may revoke globally.
+async fn delete_messages(
+    db: &mut PgConnection,
+    me: i64,
+    mut ids: Vec<i32>,
+    revoke: bool,
+) -> Result<(i32, i32)> {
+    ids.sort_unstable();
+    ids.dedup();
+    let targets:Vec<(i64,i32,i64)>=sqlx::query_as("SELECT other.owner_id,other.pts,i.sender FROM inbox i JOIN inbox other USING(sender,random_id)
+ WHERE i.owner_id=$1 AND i.pts=ANY($2) AND ($3 OR other.owner_id=$1)
+ UNION ALL SELECT other.owner_id,other.pts,p.sender FROM group_delivery g JOIN members m ON m.room=g.room AND m.member=$1 JOIN posts p ON p.room=g.room AND p.id=g.post_id JOIN group_delivery other ON other.room=g.room AND other.post_id=g.post_id
+ WHERE g.owner_id=$1 AND g.pts=ANY($2) AND ($3 OR other.owner_id=$1) ORDER BY 1,2")
+ .bind(me).bind(ids).bind(revoke).fetch_all(&mut *db).await?;
+    if revoke && targets.iter().any(|t| t.2 != me) {
+        return Err(Error::Rpc(403, "MESSAGE_AUTHOR_REQUIRED"));
+    }
+    let owners: Vec<_> = targets.iter().map(|t| t.0).chain([me]).collect();
+    let messages: Vec<_> = targets.iter().map(|t| t.1).collect();
+    sqlx::query("SELECT id FROM accounts WHERE id=ANY($1) ORDER BY id FOR UPDATE")
+        .bind(&owners)
+        .execute(&mut *db)
+        .await?;
+    quota(db, me).await?;
+    Ok(sqlx::query_as("WITH pending AS MATERIALIZED (
+ SELECT x.owner_id,x.message_id,row_number() OVER(PARTITION BY owner_id ORDER BY message_id)::int n
+ FROM unnest($1::bigint[],$2::integer[]) x(owner_id,message_id)
+ WHERE message_id IS NOT NULL AND NOT EXISTS(SELECT FROM deletions d WHERE d.owner_id=x.owner_id AND d.message_id=x.message_id)
+ ),counts AS (SELECT owner_id,max(n) amount FROM pending GROUP BY owner_id),
+ advanced AS (UPDATE accounts a SET pts=pts+c.amount FROM counts c WHERE a.id=c.owner_id RETURNING a.id,a.pts,c.amount),
+ written AS (INSERT INTO deletions SELECT owner_id,a.pts-a.amount+p.n,message_id FROM pending p JOIN advanced a ON a.id=p.owner_id)
+ SELECT coalesce(u.pts,a.pts),coalesce(u.amount,0) FROM accounts a LEFT JOIN advanced u ON a.id=u.id WHERE a.id=$3")
+ .bind(owners).bind(messages).bind(me).fetch_one(db).await?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

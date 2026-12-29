@@ -1,5 +1,5 @@
 #!/bin/bash
-# Forced command. No shell, arbitrary path, or migration privileges.
+# Forced command. No shell, arbitrary path or submitted SQL.
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 [[ ${SSH_ORIGINAL_COMMAND:-} =~ ^install\ ([a-f0-9]{40})\ ([a-f0-9]{64})$ ]] || exit 64
@@ -36,12 +36,38 @@ healthy() {
     done
     return 1
 }
+# Only the independent operator can stage this revision-specific SQL.
+plan=/etc/tg-rs/reviewed/$revision.sql
+if [[ -f $plan ]]; then
+    [[ $(stat -c %u:%a "$plan") == 0:600 ]] || exit 64
+    runuser -u tg_owner -- psql -X -1 -v ON_ERROR_STOP=1 -d tg <"$plan"
+fi
 activate "$target"
-if ! systemctl restart tg-rs || ! healthy; then
+roll() {
+    local unit pid attempt found
+    local units=(tg-rs)
+    if systemctl is-enabled --quiet tg-rs-secondary.service 2>/dev/null; then
+        units=(tg-rs-secondary tg-rs)
+    fi
+    for unit in "${units[@]}"; do
+        systemctl restart "$unit" || return 1
+        healthy || return 1
+        if (( ${#units[@]} > 1 )); then
+            pid=$(systemctl show "$unit" --property MainPID --value) || return 1
+            [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+            found=no
+            for attempt in {1..40}; do
+                if curl --max-time 2 -fsS http://127.0.0.1:18082/metrics | grep -Fxq "tg_process_id $pid"; then found=yes; break; fi
+                sleep 0.5
+            done
+            [[ $found == yes ]] || return 1
+        fi
+    done
+}
+if ! roll; then
     echo "Deployment failed, restoring $previous" >&2
     activate "$previous"
-    systemctl restart tg-rs
-    healthy
+    roll
     exit 1
 fi
 echo "Active release $target"

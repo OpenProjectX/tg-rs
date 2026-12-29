@@ -12,7 +12,7 @@ from recovery import ready, sql
 def cluster(stack):
     password = secrets.token_hex(24)
     pg = stack.enter_context(
-        container("postgres:17-alpine", 5432).with_env("POSTGRES_PASSWORD", password)
+        container("postgres:18-alpine", 5432).with_env("POSTGRES_PASSWORD", password)
     )
     ready(pg)
     os.environ.update(

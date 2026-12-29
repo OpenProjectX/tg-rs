@@ -1,5 +1,6 @@
 //! HTTPS companion API for the Android enterprise account. Direct messages,
 //! cursors, device lifetimes and account gates are shared with MTProto.
+mod team;
 use crate::{Error, Shared, rpc};
 use axum::{
     Json,
@@ -148,7 +149,7 @@ async fn do_create(tx: &mut PgConnection, me: i64, mut r: Create) -> Result<Json
     if r.title.trim().is_empty()
         || r.title.chars().count() > 100
         || r.title.chars().any(char::is_control)
-        || !(2..=500).contains(&r.members.len())
+        || !(1..=500).contains(&r.members.len())
     {
         return Err(Error::Bad);
     }
@@ -214,7 +215,7 @@ pub async fn dialogs(
                coalesce(d.pts,0) AS last,d.preview,d.sent_at,d.sender
            FROM accounts a LEFT JOIN LATERAL (
                SELECT i.pts,left(m.body,160) preview,m.sent_at,m.sender
-               FROM inbox i JOIN messages m USING(sender,random_id)
+               FROM live_inbox i JOIN messages m USING(sender,random_id)
                WHERE i.owner_id=$1 AND i.peer=a.id ORDER BY i.pts DESC LIMIT 1
            ) d ON true
            WHERE a.enabled AND a.directory_active AND a.issuer=(SELECT issuer FROM accounts WHERE id=$1)
@@ -223,12 +224,12 @@ pub async fn dialogs(
            SELECT -r.id,r.title,CASE WHEN broadcast THEN 'channel' ELSE 'group' END,
                NOT r.broadcast OR r.owner_id=$1,r.last_id,left(post.body,160),post.sent_at,post.sender
            FROM rooms r JOIN members m ON m.room=r.id
-           LEFT JOIN posts post ON post.room=r.id AND post.id=r.last_id WHERE m.member=$1
+           LEFT JOIN visible_posts post ON post.viewer=$1 AND post.room=r.id AND post.id=r.last_id WHERE m.member=$1
          ) SELECT p.*,coalesce(t.through_id,0) AS read,
            CASE WHEN p.peer<0 THEN
-             (SELECT count(*)::int FROM posts WHERE room=-p.peer AND sender<>$1 AND id>coalesce(t.through_id,0))
+             (SELECT count(*)::int FROM visible_posts WHERE viewer=$1 AND room=-p.peer AND sender<>$1 AND id>coalesce(t.through_id,0))
            ELSE
-             (SELECT count(*)::int FROM inbox i WHERE i.owner_id=$1 AND i.peer=p.peer
+             (SELECT count(*)::int FROM live_inbox i WHERE i.owner_id=$1 AND i.peer=p.peer
                AND i.sender<>$1 AND i.pts>coalesce(t.through_id,0))
            END unread
            FROM peers p LEFT JOIN receipts t ON t.peer=p.peer AND t.owner_id=$1
@@ -288,7 +289,7 @@ async fn do_history(tx: &mut PgConnection, me: i64, peer: i64, q: History) -> Re
     }
     let query = if peer > 0 {
         "SELECT i.pts id,m.sender,a.display_name name,m.body,m.sent_at,m.file_id,f.name filename,
-            ($1=$2 OR coalesce(other.pts<=r.through_id,false)) seen FROM inbox i JOIN messages m USING(sender,random_id)
+            ($1=$2 OR coalesce(other.pts<=r.through_id,false)) seen FROM live_inbox i JOIN messages m USING(sender,random_id)
          JOIN accounts a ON a.id=m.sender LEFT JOIN files f ON m.file_id=f.id
          LEFT JOIN inbox other ON other.sender=m.sender AND other.random_id=m.random_id AND other.owner_id=$2
          LEFT JOIN receipts r ON r.owner_id=$2 AND r.peer=$1
@@ -296,8 +297,8 @@ async fn do_history(tx: &mut PgConnection, me: i64, peer: i64, q: History) -> Re
     } else {
         member(&mut *tx, me, room(peer)?).await?;
         "SELECT p.id,p.sender,a.display_name name,p.body,p.sent_at,p.file_id,f.name filename,false seen
-         FROM posts p JOIN accounts a ON a.id=p.sender LEFT JOIN files f ON f.id=p.file_id
-         JOIN members m ON m.room=p.room AND m.member=$1 WHERE p.room=-($2::bigint) AND p.id>$3 AND p.id<$4"
+         FROM visible_posts p JOIN accounts a ON a.id=p.sender LEFT JOIN files f ON f.id=p.file_id
+         JOIN members m ON m.room=p.room AND m.member=$1 WHERE p.viewer=$1 AND p.room=-($2::bigint) AND p.id>$3 AND p.id<$4"
     };
     let order = if q.after.is_some() { "ASC" } else { "DESC" };
     let mut items: Vec<Item> = sqlx::query_as(&format!("{query} ORDER BY 1 {order} LIMIT 101"))
@@ -376,7 +377,7 @@ async fn do_send(tx: &mut PgConnection, me: i64, peer: i64, msg: Send) -> Result
         let reply: Option<i32> = if let Some(id) = msg.reply {
             Some(
                 sqlx::query_scalar(
-                    "SELECT post_id FROM group_delivery WHERE owner_id=$1 AND pts=$2 AND room=$3",
+                    "SELECT post_id FROM live_delivery WHERE owner_id=$1 AND pts=$2 AND room=$3",
                 )
                 .bind(me)
                 .bind(id)
@@ -465,7 +466,7 @@ pub async fn read(db: &mut PgConnection, me: i64, peer: i64, through: i32) -> Re
         if ids.len() != 2 {
             return Err(Error::Denied);
         }
-        sqlx::query("SELECT 1 FROM inbox WHERE owner_id=$1 AND peer=$2 AND pts=$3")
+        sqlx::query("SELECT 1 FROM live_inbox WHERE owner_id=$1 AND peer=$2 AND pts=$3")
             .bind(me)
             .bind(peer)
             .bind(through)
@@ -485,7 +486,7 @@ pub async fn read(db: &mut PgConnection, me: i64, peer: i64, through: i32) -> Re
     .rows_affected();
     if peer < 0 {
         let point: Option<i32> = sqlx::query_scalar(
-            "SELECT pts FROM group_delivery WHERE owner_id=$1 AND room=$2 AND post_id=$3",
+            "SELECT pts FROM live_delivery WHERE owner_id=$1 AND room=$2 AND post_id=$3",
         )
         .bind(me)
         .bind(room(peer)?)
@@ -524,7 +525,7 @@ pub async fn read(db: &mut PgConnection, me: i64, peer: i64, through: i32) -> Re
         ));
     }
     let pts=sqlx::query_scalar("WITH advanced AS (UPDATE accounts SET pts=pts+1 WHERE id IN ($1,$2) RETURNING id,pts),
-          other AS (SELECT b.pts FROM inbox a JOIN inbox b USING(sender,random_id) WHERE a.owner_id=$1 AND a.pts=$3 AND b.owner_id=$2),
+          other AS (SELECT b.pts FROM live_inbox a JOIN inbox b USING(sender,random_id) WHERE a.owner_id=$1 AND a.pts=$3 AND b.owner_id=$2),
           journal AS (INSERT INTO read_updates(owner_id,peer,pts,outgoing,through_id)
           SELECT id,CASE WHEN id=$1 THEN $2 ELSE $1 END,pts,id=$2,
           CASE WHEN id=$1 THEN $3 ELSE (SELECT pts FROM other) END FROM advanced RETURNING owner_id,pts)
@@ -633,8 +634,8 @@ pub async fn download(
     let _transfer = app.transfers.try_acquire().map_err(|_| Error::Busy)?;
     let store = app.files.as_ref().ok_or(Error::Busy)?;
     let (parts,thumbnail):(Option<Vec<String>>,Option<String>)=
-        sqlx::query_as("SELECT parts,thumbnail FROM files WHERE id=$1 AND (uploader=$2 OR EXISTS(SELECT 1 FROM messages WHERE file_id=$1 AND recipient=$2)
-        OR EXISTS(SELECT 1 FROM posts p JOIN members m ON m.room=p.room WHERE p.file_id=$1 AND m.member=$2))")
+        sqlx::query_as("SELECT parts,thumbnail FROM files WHERE id=$1 AND (uploader=$2 OR EXISTS(SELECT 1 FROM messages JOIN live_inbox USING(sender,random_id) WHERE file_id=$1 AND owner_id=$2)
+        OR EXISTS(SELECT 1 FROM visible_posts p WHERE p.file_id=$1 AND p.viewer=$2))")
         .bind(&id).bind(me).fetch_optional(&app.db).await?.ok_or(Error::Denied)?;
     let key = match (segment.preview.unwrap_or(false), segment.part, parts) {
         (true, None, _) => thumbnail.ok_or(Error::Bad)?,
@@ -675,6 +676,7 @@ pub async fn logout(State(app): State<Shared>, h: HeaderMap) -> Result<Json<Valu
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Work {
+    Team(team::Request),
     Contact {
         user: i64,
         remove: bool,
@@ -761,6 +763,7 @@ pub async fn work(db: &mut PgConnection, me: i64, kid: i64, text: &str) -> Resul
         return Err(Error::Rpc(403, "FEATURE_DISABLED"));
     }
     let value = match query {
+        Work::Team(r) => team::execute(db, me, r, community).await?,
         Work::Contact { user, remove } => {
             if !community || user == me {
                 return Err(Error::Bad);
@@ -797,6 +800,11 @@ pub async fn work(db: &mut PgConnection, me: i64, kid: i64, text: &str) -> Resul
         }
         Work::Channel { parent, title } => {
             let parent = room(parent)?;
+            sqlx::query("SELECT id FROM rooms WHERE id=$1 AND owner_id=$2 FOR UPDATE")
+                .bind(parent)
+                .bind(me)
+                .execute(&mut *db)
+                .await?;
             let members:Vec<i64>=sqlx::query_scalar("SELECT m.member FROM team_spaces s JOIN rooms r ON r.id=s.room JOIN members m ON m.room=r.id WHERE s.room=$1 AND s.parent IS NULL AND r.owner_id=$2")
                 .bind(parent).bind(me).fetch_all(&mut *db).await?;
             if members.is_empty() {
@@ -838,10 +846,10 @@ pub async fn work(db: &mut PgConnection, me: i64, kid: i64, text: &str) -> Resul
             };
             let items:Vec<Item>=sqlx::query_as(
              "SELECT -d.room peer,d.pts id,r.title name,left(p.body,240) body,coalesce(parent.pts,d.pts) root
-              FROM group_delivery d JOIN members m ON m.room=d.room AND m.member=d.owner_id
+              FROM live_delivery d JOIN members m ON m.room=d.room AND m.member=d.owner_id
               JOIN accounts a ON a.id=d.owner_id JOIN rooms r ON r.id=d.room
               JOIN posts p ON p.room=d.room AND p.id=d.post_id
-              LEFT JOIN group_delivery parent ON parent.owner_id=d.owner_id AND parent.room=p.room AND parent.post_id=p.reply_post
+              LEFT JOIN live_delivery parent ON parent.owner_id=d.owner_id AND parent.room=p.room AND parent.post_id=p.reply_post
               WHERE d.owner_id=$1 AND CASE $2::int
                 WHEN 0 THEN p.sender<>$1 AND a.handle<>'' AND ('@'||lower(a.handle))=ANY(regexp_split_to_array(lower(p.body),'[^a-z0-9_@.-]+'))
                 WHEN 1 THEN parent.pts IS NOT NULL
@@ -925,10 +933,10 @@ pub async fn work(db: &mut PgConnection, me: i64, kid: i64, text: &str) -> Resul
         Work::Preview { peer, message } => {
             let file: Option<String> = sqlx::query_scalar(
                 "SELECT f.id FROM files f JOIN (
-                   SELECT m.file_id FROM inbox i JOIN messages m USING(sender,random_id)
+                   SELECT m.file_id FROM live_inbox i JOIN messages m USING(sender,random_id)
                    WHERE i.owner_id=$1 AND i.peer=$2 AND i.pts=$3
                    UNION ALL
-                   SELECT p.file_id FROM group_delivery d JOIN posts p ON d.room=p.room AND d.post_id=p.id
+                   SELECT p.file_id FROM live_delivery d JOIN posts p ON d.room=p.room AND d.post_id=p.id
                    JOIN members b ON b.room=d.room AND b.member=d.owner_id
                    WHERE d.owner_id=$1 AND -d.room=$2 AND d.pts=$3
                  ) visible ON visible.file_id=f.id WHERE f.thumbnail IS NOT NULL")
@@ -944,10 +952,10 @@ pub async fn work(db: &mut PgConnection, me: i64, kid: i64, text: &str) -> Resul
                 parts: i32,
             }
             let rows: Vec<File> = if peer > 0 {
-                sqlx::query_as("SELECT f.id,f.name,f.size,coalesce(cardinality(f.parts),0) parts FROM inbox i JOIN messages m USING(sender,random_id) JOIN files f ON f.id=m.file_id WHERE i.owner_id=$1 AND i.peer=$2 ORDER BY i.pts DESC LIMIT 100")
+                sqlx::query_as("SELECT f.id,f.name,f.size,coalesce(cardinality(f.parts),0) parts FROM live_inbox i JOIN messages m USING(sender,random_id) JOIN files f ON f.id=m.file_id WHERE i.owner_id=$1 AND i.peer=$2 ORDER BY i.pts DESC LIMIT 100")
                 .bind(me).bind(peer).fetch_all(db).await?
             } else {
-                sqlx::query_as("SELECT f.id,f.name,f.size,coalesce(cardinality(f.parts),0) parts FROM members b JOIN posts p ON p.room=b.room JOIN files f ON f.id=p.file_id WHERE b.member=$1 AND b.room=$2 ORDER BY p.id DESC LIMIT 100")
+                sqlx::query_as("SELECT f.id,f.name,f.size,coalesce(cardinality(f.parts),0) parts FROM members b JOIN visible_posts p ON p.viewer=$1 AND p.room=b.room JOIN files f ON f.id=p.file_id WHERE b.member=$1 AND b.room=$2 ORDER BY p.id DESC LIMIT 100")
                 .bind(me).bind(room(peer)?).fetch_all(db).await?
             };
             json!({"items":rows})
@@ -1010,9 +1018,10 @@ pub async fn work(db: &mut PgConnection, me: i64, kid: i64, text: &str) -> Resul
                 space: bool,
                 parent: Option<i64>,
                 owner: bool,
+                manager: bool,
             }
-            let items:Vec<Group>=sqlx::query_as("SELECT -r.id peer,r.title,r.last_id last,s.room IS NOT NULL space,-s.parent parent,r.owner_id=$1 AS owner,(SELECT count(*)::int FROM members WHERE room=r.id) participants,
-              (SELECT count(*) FROM posts WHERE room=r.id AND sender<>$1 AND id>coalesce(t.through_id,0)) unread
+            let items:Vec<Group>=sqlx::query_as("SELECT -r.id peer,r.title,r.last_id last,s.room IS NOT NULL space,-s.parent parent,r.owner_id=$1 AS owner,m.manager,(SELECT count(*)::int FROM members WHERE room=r.id) participants,
+              (SELECT count(*) FROM visible_posts WHERE viewer=$1 AND room=r.id AND sender<>$1 AND id>coalesce(t.through_id,0)) unread
               FROM members m JOIN rooms r ON r.id=m.room LEFT JOIN team_spaces s ON s.room=r.id LEFT JOIN receipts t ON t.peer=-r.id AND t.owner_id=m.member
               WHERE m.member=$1 AND NOT r.broadcast ORDER BY unread DESC,r.id DESC LIMIT 500")
                 .bind(me).fetch_all(db).await?;
@@ -1032,9 +1041,9 @@ pub async fn work(db: &mut PgConnection, me: i64, kid: i64, text: &str) -> Resul
             }
             let items: Vec<Hit> = sqlx::query_as(
                 "SELECT i.peer,i.pts id,a.display_name name,left(m.body,240) body,m.sent_at
-                FROM inbox i JOIN messages m USING(sender,random_id) JOIN accounts a ON a.id=i.peer
+                FROM live_inbox i JOIN messages m USING(sender,random_id) JOIN accounts a ON a.id=i.peer
                 WHERE i.owner_id=$1 AND strpos(lower(m.body),lower($2))>0
-                UNION ALL SELECT -p.room,d.pts,r.title,left(p.body,240),p.sent_at FROM posts p JOIN group_delivery d ON d.room=p.room AND d.post_id=p.id AND d.owner_id=$1
+                UNION ALL SELECT -p.room,d.pts,r.title,left(p.body,240),p.sent_at FROM posts p JOIN live_delivery d ON d.room=p.room AND d.post_id=p.id AND d.owner_id=$1
                 JOIN members g ON g.room=p.room JOIN rooms r ON r.id=p.room
                 WHERE g.member=$1 AND NOT r.broadcast AND strpos(lower(p.body),lower($2))>0
                 ORDER BY sent_at DESC,id DESC LIMIT 50",

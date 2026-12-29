@@ -87,14 +87,18 @@ impl Directory {
             .map_err(|_| Error::Denied)?;
         let _ = ldap.unbind().await;
         let [row] = rows.try_into().map_err(|_: Vec<_>| Error::Denied)?;
-        let attrs = SearchEntry::construct(row).attrs;
+        let attrs = SearchEntry::construct(row)
+            .attrs
+            .into_iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v))
+            .collect::<std::collections::HashMap<_, _>>();
         if attrs
-            .get("employeeType")
+            .get("employeetype")
             .is_some_and(|v| v.iter().any(|s| s.eq_ignore_ascii_case("disabled")))
         {
             return Err(Error::Denied);
         }
-        let [uuid] = attrs.get("entryUUID").ok_or(Error::Denied)?.as_slice() else {
+        let [uuid] = attrs.get("entryuuid").ok_or(Error::Denied)?.as_slice() else {
             return Err(Error::Denied);
         };
         if uuid.is_empty() {
@@ -268,7 +272,11 @@ async fn reconcile(app: &Shared, reader: Option<&(String, String)>) -> anyhow::R
     sqlx::query("CREATE TEMP TABLE roster(subject text PRIMARY KEY,handle text,name text,email text,dept text,title text,active boolean) ON COMMIT DROP").execute(&mut *tx).await?;
     let mut count = 0;
     while let Some(row) = rows.next().await? {
-        let attrs = SearchEntry::construct(row).attrs;
+        let attrs = SearchEntry::construct(row)
+            .attrs
+            .into_iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v))
+            .collect::<std::collections::HashMap<_, _>>();
         let get = |key: &str| {
             attrs
                 .get(key)
@@ -277,7 +285,7 @@ async fn reconcile(app: &Shared, reader: Option<&(String, String)>) -> anyhow::R
                 .unwrap_or("")
         };
         let fields = [
-            get("entryUUID"),
+            get("entryuuid"),
             get("uid"),
             get("cn"),
             get("mail"),
@@ -293,7 +301,7 @@ async fn reconcile(app: &Shared, reader: Option<&(String, String)>) -> anyhow::R
                     .all(|s| s.len() <= 256 && !s.chars().any(char::is_control))
         );
         let active = !attrs
-            .get("employeeType")
+            .get("employeetype")
             .is_some_and(|v| v.iter().any(|s| s.eq_ignore_ascii_case("disabled")));
         sqlx::query("INSERT INTO roster VALUES($1,$2,$3,$4,$5,$6,$7)")
             .bind(fields[0])

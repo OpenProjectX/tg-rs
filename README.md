@@ -1,12 +1,12 @@
 # tg-rs
 
-See [universal profiles, server roles and Android discovery](docs/universal.md). The existing enterprise installation remains the default.
+See the [0.3.0 upgrade and delivery guide](docs/0.3.md) and [universal profiles, server roles and Android discovery](docs/universal.md). The existing enterprise installation remains the default.
 
 Rust server for an internal messaging pilot. The [Android fork](https://github.com/OpenProjectX/Telegram-Android) is shared by both profiles. For enterprise, enter a work server on launch and authenticate with LDAP or OIDC. Telegram's Android chat UI uses [encrypted MTProto 2.0 over HTTPS](docs/workspace.md) with a small enterprise RPC extension. Stock Telegram clients cannot enroll.
 
 **Status — for isolated evaluation.** This is a single-organization MVP with an independently tested wire path. It has no external security review or production load qualification. The server can read messages and PostgreSQL stores the text. There is no end-to-end encryption.
 
-The [OpenProjectX pilot](https://tg.openprojectx.org/v1/config) uses [direct OpenLDAP authentication](deploy/host/README.md) and [private Cloudflare R2 attachments](deploy/r2/README.md). The [Android fork](https://github.com/OpenProjectX/Telegram-Android/blob/master/OPENPROJECTX.md) builds a separately signed ARM64 package.
+The [OpenProjectX pilot](https://tg.openprojectx.org/v1/config) uses [direct ldap-rs authentication](docs/0.3.md) and [private Cloudflare R2 attachments](deploy/r2/README.md). The [Android fork](https://github.com/OpenProjectX/Telegram-Android/blob/master/OPENPROJECTX.md) builds a separately signed ARM64 package.
 
 ## Run the demo
 
@@ -46,9 +46,9 @@ Local issuance requires database credentials and the master key. Keep it on a de
 
 ## Enterprise identity
 
-### Direct OpenLDAP sign-in
+### Direct LDAP sign-in
 
-The deployed pilot uses the [LDAPI configuration](deploy/host/ldap.env). Set TG_AUTH=ldap, TG_LDAP_REALM to a stable directory identifier, TG_LDAP_BASE_DN to the people container and TG_LDAP_URL to an encoded local Unix socket or a verified ldaps:// endpoint. Use HTTPS at the application ingress. Keep TG_LOCAL_ONLY unset. All replicas must share the directory and the same realm value.
+The deployed pilot uses [ldap-rs over LDAPS](docs/0.3.md). Set TG_AUTH=ldap, TG_LDAP_REALM to a stable directory identifier, TG_LDAP_BASE_DN to the people container and TG_LDAP_URL to an encoded local Unix socket or a verified ldaps:// endpoint. Use HTTPS at the application ingress. Keep TG_LOCAL_ONLY unset. All replicas must share the directory and the same realm value.
 
 On the **Work server** screen, enter `https://tg.openprojectx.org` and sign in with the username and password issued by the administrator. The CLI prompts for the password interactively.
 

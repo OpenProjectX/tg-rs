@@ -127,6 +127,34 @@ with node() as (url, _):
     assert not work(outsider, op="mentions")["items"]
     assert work(alice, op="diagnostics")["provider"] == "none"
     print("PASS team owner, channel membership, replies, mentions and isolation")
+    def team(client, action, peer=channel, **opts):
+        return work(client,op="team",action=action,peer=peer,**opts)
+    assert len(team(bob,"members")["items"])==2
+    assert team(alice,"threads")["items"][0]["unread"]==1
+    assert len(team(alice,"thread",root=1)["items"])==2
+    assert team(alice,"threads")["items"][0]["unread"]==0
+    team(alice,"unfollow",root=1)
+    assert not team(alice,"threads")["items"]
+    team(alice,"follow",root=1)
+    team(alice,"reply",root=1,user=509,q="in thread")
+    assert len(team(alice,"thread",root=1)["items"])==3
+    private=team(alice,"private",space,q="leadership")["peer"]
+    public=team(alice,"public",space,q="town hall")["peer"]
+    assert [x["peer"] for x in team(outsider,"browse")["items"]]==[public]
+    team(outsider,"join",user=public)
+    team(alice,"promote",space,user=bob.me)
+    owned=team(bob,"private",space,q="managed")["peer"]
+    assert next(m for m in team(bob,"members",owned)["items"] if m["id"]==alice.me)["role"]=="owner"
+    team(bob,"add",space,user=outsider.me)
+    team(alice,"add",private,user=outsider.me)
+    team(alice,"remove",space,user=outsider.me)
+    assert not work(outsider,op="groups")["items"]
+    try:
+        team(outsider,"members",private)
+        raise AssertionError("removed user retained access")
+    except ValueError:
+        pass
+    print("PASS thread unread, subscription, permissions, private and listed channels, cascading removal")
 
     def admin(*args):
         env = dict(os.environ, DATABASE_URL=os.environ["TG_OPERATOR_URL"])

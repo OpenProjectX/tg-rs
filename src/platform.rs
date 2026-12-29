@@ -31,6 +31,8 @@ pub async fn discovery(State(app): State<Shared>) -> Result<Json<Value>, Error> 
     let community = matches!(app.idp, auth::Backend::Community);
     let tcp = app.tcp_port;
     let mut response = workspace::discovery(State(app.clone())).await?.0;
+    response["email_code"] = json!(app.delivery.mail.is_some());
+    response["phone_code"] = json!(app.delivery.sms.is_some());
     response["schema_version"] = json!(1);
     response["profile"] = json!(if community { "community" } else { "enterprise" });
     response["protocol"] =
@@ -40,6 +42,10 @@ pub async fn discovery(State(app): State<Shared>) -> Result<Json<Value>, Error> 
 }
 
 pub async fn invite(db: &sqlx::PgPool, handle: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !handle.to_ascii_lowercase().starts_with("member_"),
+        "reserved prefix"
+    );
     let token = hex::encode(rand::random::<[u8; 24]>());
     sqlx::query("INSERT INTO community_keys(handle,digest) VALUES($1,$2)")
         .bind(handle)

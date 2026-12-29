@@ -1,0 +1,25 @@
+#!/bin/bash
+# Emit a reviewed, revision-specific upgrade for an existing SQLx installation.
+# This output is provisioned by an operator, never accepted over the CI key.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+file=migrations/0015_teams.sql
+sum=$(sha384sum "$file" | cut -d' ' -f1)
+cat <<SQL
+SET LOCAL lock_timeout='5s';
+SET LOCAL statement_timeout='120s';
+LOCK TABLE _sqlx_migrations IN EXCLUSIVE MODE;
+DO \$\$
+BEGIN
+ IF current_user <> 'tg_owner' OR current_database() <> 'tg'
+    OR (SELECT count(*) FROM _sqlx_migrations WHERE success AND version BETWEEN 1 AND 14) <> 14
+    OR EXISTS(SELECT FROM _sqlx_migrations WHERE NOT success OR version>15 OR (version=15 AND encode(checksum,'hex')<>'$sum'))
+ THEN RAISE EXCEPTION 'Unexpected owner, database or schema revision'; END IF;
+END \$\$;
+SELECT NOT EXISTS(SELECT FROM _sqlx_migrations WHERE version=15) AS pending \gset
+\if :pending
+SQL
+cat "$file"
+printf "\nINSERT INTO _sqlx_migrations(version,description,success,checksum,execution_time) VALUES(15,'teams',true,decode('%s','hex'),0);\n" "$sum"
+echo '\endif'
+cat deploy/grants.sql

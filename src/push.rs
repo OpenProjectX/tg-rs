@@ -83,6 +83,15 @@ impl Sender {
             }
         })
         .await;
+        crate::metrics::push(
+            provider == "ntfy",
+            match &result {
+                Ok(Ok(200)) => 0,
+                Ok(Ok(404)) => 1,
+                _ if attempts >= 10 => 3,
+                _ => 2,
+            },
+        );
         let query = match result {
             Ok(Ok(200)) => "UPDATE push_devices SET pending=NULL,due=NULL,attempts=0",
             Ok(Ok(404)) => "DELETE FROM push_devices",

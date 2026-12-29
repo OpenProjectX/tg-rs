@@ -1,0 +1,16 @@
+#!/bin/bash
+# Install after the LDAPS cutover and first compatible binary deployment.
+set -euo pipefail
+cd "$(dirname "$0")"
+grep -q '^TG_LDAP_URL=ldaps://' /etc/tg-rs/server.env
+sed -e 's/ slapd.service//g' -e '/^SupplementaryGroups=tg-directory/d' ../tg-rs.service >/etc/systemd/system/tg-rs.service
+for unit in tg-rs tg-rs-secondary; do
+    install -Dm644 replicas.conf "/etc/systemd/system/$unit.service.d/replicas.conf"
+done
+install -m644 /etc/systemd/system/tg-rs.service /etc/systemd/system/tg-rs-secondary.service
+install -m755 ../tg-rs-ci-install /usr/local/sbin/
+systemctl daemon-reload
+systemctl restart tg-rs
+systemctl enable --now tg-rs-secondary
+sleep 2
+systemctl is-active tg-rs tg-rs-secondary

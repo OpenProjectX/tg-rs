@@ -93,6 +93,14 @@ def transport(url, d, helper, recipient):
         assert isinstance(obj, expected)
         responses.append(obj)
         assert web.post(url + "/api", data=frame, timeout=5).status_code == 401
+    for ping in [struct.pack("<Iq",0x7abe77ec,71),struct.pack("<Iqi",0xf3427b8c,72,60)]:
+        mid=(time.time_ns()*(1<<32)//10**9)&~3
+        frame=run("seal",struct.pack("<qii",mid,2*len(queries),len(ping))+ping)
+        sock.sendall(struct.pack("<I",len(frame))+frame)
+        size,=struct.unpack("<I",stream.read(4))
+        body=run("open",stream.read(size))
+        _,seq,n,tag,ref,pid=struct.unpack("<qiiIqq",body)
+        assert (seq,n,tag,ref,pid)==(2*len(queries),20,0x347773c5,mid,struct.unpack_from("<q",ping,4)[0])
     stream.close()
     sock.close()
     assert responses[2].id == responses[3].id == responses[4].messages[0].id

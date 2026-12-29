@@ -41,7 +41,7 @@ def setup(stack):
 
     def db(name):
         return (
-            container("postgres:17-alpine", 5432)
+            container("postgres:18-alpine", 5432)
             .with_network(net)
             .with_network_aliases(name)
             .with_env("POSTGRES_PASSWORD", pw)

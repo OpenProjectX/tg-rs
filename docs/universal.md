@@ -16,7 +16,7 @@ and cross-server conversations are unsupported.
 | Environment | Behavior |
 | --- | --- |
 | TG_PROFILE=enterprise | Existing TG_AUTH=ldap or oidc enrollment |
-| TG_PROFILE=community | Username and high-entropy access key, no external identity provider |
+| TG_PROFILE=community | Access keys and optional [email and phone verification](0.3.md) |
 | TG_ROLE=all | HTTP, optional TCP, directory sync, cleanup and delivery workers |
 | TG_ROLE=api | Request handling only. Deploy a worker alongside it |
 | TG_ROLE=worker | Directory sync, cleanup and notification delivery, no public listener |

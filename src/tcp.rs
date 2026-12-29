@@ -34,6 +34,7 @@ pub async fn serve(listener: TcpListener, app: Shared) {
     }
 }
 async fn connection(mut socket: TcpStream, app: Shared) -> anyhow::Result<()> {
+    socket.set_nodelay(true)?;
     let abridged = timeout(Duration::from_secs(5), async {
         match socket.read_u8().await? {
             0xef => Ok(true),
@@ -43,7 +44,11 @@ async fn connection(mut socket: TcpStream, app: Shared) -> anyhow::Result<()> {
     })
     .await??;
     loop {
-        let data = timeout(Duration::from_secs(90), async {
+        let mut first_byte = [0u8; 1];
+        anyhow::ensure!(
+            timeout(Duration::from_secs(120), socket.peek(&mut first_byte)).await?? == 1
+        );
+        let data = timeout(Duration::from_secs(10), async {
             let size = if abridged {
                 let first = socket.read_u8().await?;
                 let words = match first {

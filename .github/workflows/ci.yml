@@ -25,6 +25,7 @@ jobs:
           bash -n deploy/host/enable-roster
           bash -n deploy/host/bootstrap
           bash -n deploy/host/migrate
+          bash -n deploy/ldap-rs/enable-replicas
       - uses: OpenProjectX/jenkins-pipelines@3a152f2fb9ca5c8d7930a90fd50b5e3980c16533
         with:
           plugins-file: .jenkins/plugins.txt
@@ -60,8 +61,10 @@ jobs:
           tests/prepare-ntfy.sh
           python -m pip install bcrypt==4.3.0
           NTFY_PYTHON="$(command -v python)" NTFY_BIN="$PWD/target/ntfy/ntfy_2.39.0_linux_amd64/ntfy" tests/run.sh
+          tests/migrate.sh
           python tests/recovery.py
           python tests/restore.py
+          TG_SECONDS=10 TG_SENDERS=12 python tests/load.py
       - name: Direct OpenLDAP authentication
         run: |
           docker build -f tests/openldap.Dockerfile -t tg-rs-openldap:test .

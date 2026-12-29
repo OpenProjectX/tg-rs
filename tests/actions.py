@@ -66,3 +66,22 @@ with node() as (url, _):
     assert rows[0].reply_to.reply_to_msg_id == ack.id
     assert rows[1].message=="release today" and rows[1].reactions.results[0].count == 1
     print("PASS group replies, edits and reactions")
+    cursor=b.call(f.updates.GetStateRequest()).pts
+    try:
+        b.call(f.messages.DeleteMessagesRequest([history.messages[0].id], revoke=True))
+        raise AssertionError("revoked another member's message")
+    except ValueError as e:
+        assert "AUTHOR_REQUIRED" in str(e)
+    assert a.call(f.messages.DeleteMessagesRequest([ack.id], revoke=True)).pts_count==1
+    assert a.call(f.messages.DeleteMessagesRequest([ack.id], revoke=True)).pts_count==0
+    assert b.changes(cursor).other_updates[0].messages==[history.messages[0].id]
+    assert not work(b,op="search",q="release")["items"]
+    assert a.call(f.messages.SendMessageRequest(room,"release",random_id=907)).id==ack.id
+    assert not work(a,op="search",q="release")["items"]
+    msg=a.send(b.me,"removed",920)
+    cursor=second.call(f.updates.GetStateRequest()).pts
+    a.call(f.messages.DeleteMessagesRequest([msg.id],revoke=False))
+    assert second.changes(cursor).other_updates[0].messages==[msg.id]
+    assert b.history(a.me).messages[0].message=="removed"
+    assert second.history(b.me).messages[0].message!="removed"
+    print("PASS local and author deletion, retry, search and peer-specific recovery")

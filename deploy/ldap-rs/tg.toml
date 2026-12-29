@@ -1,0 +1,12 @@
+
+[[acl]]
+target = "ou=tg,dc=example,dc=org"
+subject = "group:cn=tg-readers,dc=example,dc=org"
+attributes = ["objectclass","uid","cn","mail","entryuuid","ou","title","employeetype"]
+permissions = ["read","search"]
+
+[[acl]]
+target = "ou=tg,dc=example,dc=org"
+subject = "self"
+attributes = ["employeetype"]
+permissions = ["read","search"]

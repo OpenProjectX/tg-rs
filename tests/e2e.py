@@ -117,6 +117,11 @@ def main():
         p2.terminate()
         p2.wait()
         three, _ = stack.enter_context(node())
+        p1.terminate()
+        p1.wait()
+        four, _ = stack.enter_context(node(TG_ROLE="api"))
+        alice.url = four
+        assert alice.call(f.updates.GetStateRequest()).pts == 16
         bob.url = alice.url = other.url = three
         assert bob.call(f.updates.GetStateRequest()).pts == 16
         assert len(bob.history(alice.me).messages) == 16

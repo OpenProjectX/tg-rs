@@ -7,6 +7,7 @@ mod notify;
 mod ntfy;
 mod platform;
 mod push;
+mod registration;
 mod rpc;
 mod tcp;
 mod wire;
@@ -30,6 +31,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tower_http::timeout::TimeoutLayer;
 
 struct App {
+    delivery: registration::Delivery,
     tcp_port: Option<u16>,
     db: PgPool,
     rsa: Option<openssl::rsa::Rsa<openssl::pkey::Private>>,
@@ -119,7 +121,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     sqlx::query(
-        "SELECT d.key_id,a.send_window,a.directory_active,t.pts,p.due,p.provider,p.last_wake,f.parts FROM devices d LEFT JOIN push_devices p ON p.device=d.key_id LEFT JOIN files f ON false JOIN accounts a ON a.id=d.owner_id LEFT JOIN timeline t ON t.owner_id=a.id LIMIT 0",
+        "SELECT (SELECT count(*) FROM thread_state WHERE false),d.key_id,a.send_window,a.directory_active,t.pts,p.due,p.provider,p.last_wake,f.parts FROM devices d LEFT JOIN push_devices p ON p.device=d.key_id LEFT JOIN files f ON false JOIN accounts a ON a.id=d.owner_id LEFT JOIN timeline t ON t.owner_id=a.id LIMIT 0",
     )
     .execute(&db)
     .await
@@ -226,6 +228,7 @@ async fn main() -> Result<()> {
         None
     };
     let app = Arc::new(App {
+        delivery: registration::Delivery::new(community)?,
         tcp_port: tcp
             .as_ref()
             .map(|l| l.local_addr().map(|a| a.port()))
@@ -267,6 +270,14 @@ async fn main() -> Result<()> {
         .route("/api", post(wire::handle))
         .route("/metrics", get(metrics::metrics))
         .route("/v1/push/ntfy", get(ntfy::subscribe))
+        .route(
+            "/v1/session/code",
+            post(registration::start).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/v1/session/verify",
+            post(registration::verify).layer(DefaultBodyLimit::max(4096)),
+        )
         .route("/.well-known/openprojectx", get(platform::discovery))
         .route(
             "/v1/session/community",
@@ -303,7 +314,23 @@ async fn main() -> Result<()> {
         ))
         .layer(axum::middleware::from_fn(metrics::record))
         .with_state(app);
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    // Opt in only behind a local reverse proxy. Each unit binds after schema
+    // and provider validation and closes its listener on graceful shutdown.
+    let listener = if env::var("TG_REUSE_PORT").as_deref() == Ok("1") {
+        ensure!(addr.ip().is_loopback(), "shared port requires loopback");
+        let socket = if addr.is_ipv4() {
+            tokio::net::TcpSocket::new_v4()?
+        } else {
+            tokio::net::TcpSocket::new_v6()?
+        };
+        socket.set_reuseaddr(true)?;
+        #[cfg(target_os = "linux")]
+        socket.set_reuseport(true)?;
+        socket.bind(addr)?;
+        socket.listen(1024)?
+    } else {
+        tokio::net::TcpListener::bind(addr).await?
+    };
     tracing::info!(%addr,"listening");
     let mut term = signal(SignalKind::terminate())?;
     axum::serve(listener, router)
