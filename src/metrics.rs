@@ -4,6 +4,16 @@ static PUSH: [[AtomicU64; 4]; 2] = [const { [const { AtomicU64::new(0) }; 4] }; 
 pub fn push(ntfy: bool, outcome: usize) {
     PUSH[usize::from(ntfy)][outcome].fetch_add(1, Relaxed);
 }
+static WEBHOOK_OK: AtomicU64 = AtomicU64::new(0);
+static WEBHOOK_FAILURE: AtomicU64 = AtomicU64::new(0);
+pub fn webhook(success: bool) {
+    (if success {
+        &WEBHOOK_OK
+    } else {
+        &WEBHOOK_FAILURE
+    })
+    .fetch_add(1, Relaxed);
+}
 static REQUESTS: AtomicU64 = AtomicU64::new(0);
 static ERRORS: AtomicU64 = AtomicU64::new(0);
 static ELAPSED: AtomicU64 = AtomicU64::new(0);
@@ -38,6 +48,11 @@ pub async fn metrics(axum::extract::State(app): axum::extract::State<crate::Shar
         app.db.num_idle(),
         4096 - app.waiting.available_permits()
     );
+    output.push_str(&format!(
+        "tg_bot_webhook_success_total {}\ntg_bot_webhook_failure_total {}\n",
+        WEBHOOK_OK.load(Relaxed),
+        WEBHOOK_FAILURE.load(Relaxed)
+    ));
     for (i, provider) in ["fcm", "ntfy"].iter().enumerate() {
         for (j, status) in ["accepted", "invalid", "deferred", "exhausted"]
             .iter()

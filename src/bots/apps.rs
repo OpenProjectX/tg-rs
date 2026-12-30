@@ -91,6 +91,7 @@ pub async fn execute(db: &mut PgConnection, me: i64, r: Request, community: bool
         sqlx::query("UPDATE bots SET digest=$3,webhook='',hook_secret='',last_error=NULL WHERE id=$1 AND (owner_id=$2 OR $4)
           AND EXISTS(SELECT FROM accounts a JOIN accounts s ON a.issuer=s.issuer WHERE a.id=$2 AND s.id=$1) RETURNING id")
         .bind(id).bind(me).bind(digest).bind(admin).fetch_optional(&mut *db).await?.ok_or(Error::Denied)?;
+        wake(db, id).await?;
         audit(db, me, id, None, action).await?;
         return Ok(json!({"token":key}));
     }

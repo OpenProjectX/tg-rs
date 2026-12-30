@@ -3,17 +3,17 @@ use std::time::Duration;
 
 // Only the head of each bot's queue may be leased. Never hold a connection
 // while waiting for a remote server. A crashed worker's lease expires.
-async fn deliver(db: &PgPool, client: &reqwest::Client) -> Result<bool> {
+async fn deliver(db: &PgPool, client: &reqwest::Client, issuer: &str) -> Result<bool> {
     let row:Option<(i64,i64,Value,String,String,i32)>=sqlx::query_as(
       "WITH candidate AS (
        SELECT q.bot,q.id,b.webhook,b.hook_secret FROM bots b JOIN accounts a ON a.id=b.owner_id
        JOIN accounts s ON s.id=b.id JOIN bot_destinations d ON d.bot=b.id AND d.url=b.webhook
        JOIN bot_queue q ON q.bot=b.id AND q.id=(SELECT min(id) FROM eligible_updates WHERE bot=b.id)
-       WHERE b.active AND s.enabled AND a.enabled AND a.directory_active AND b.webhook<>'' AND q.due<=now()
+       WHERE s.issuer=$1 AND a.issuer=$1 AND b.active AND s.enabled AND a.enabled AND a.directory_active AND b.webhook<>'' AND q.due<=now()
        AND q.created>now()-interval '24 hours' ORDER BY q.due LIMIT 1 FOR UPDATE OF q SKIP LOCKED)
        UPDATE bot_queue q SET due=now()+interval '30 seconds',attempts=attempts+1 FROM candidate c
        WHERE q.bot=c.bot AND q.id=c.id RETURNING q.bot,q.id,q.payload,c.webhook,c.hook_secret,q.attempts")
-       .fetch_optional(db).await?;
+       .bind(issuer).fetch_optional(db).await?;
     let Some((bot, id, payload, url, secret, attempt)) = row else {
         return Ok(false);
     };
@@ -21,7 +21,9 @@ async fn deliver(db: &PgPool, client: &reqwest::Client) -> Result<bool> {
     if !secret.is_empty() {
         req = req.header("X-Telegram-Bot-Api-Secret-Token", secret)
     }
-    if req.send().await.is_ok_and(|r| r.status().is_success()) {
+    let ok = req.send().await.is_ok_and(|r| r.status().is_success());
+    crate::metrics::webhook(ok);
+    if ok {
         sqlx::query("DELETE FROM bot_queue q USING bots b WHERE q.bot=$1 AND q.id=$2 AND q.attempts=$3 AND b.id=q.bot AND b.webhook=$4")
           .bind(bot).bind(id).bind(attempt).bind(url).execute(db).await?;
     } else {
@@ -31,7 +33,7 @@ async fn deliver(db: &PgPool, client: &reqwest::Client) -> Result<bool> {
     }
     Ok(true)
 }
-pub fn worker(db: PgPool) {
+pub fn worker(db: PgPool, issuer: &str) {
     let cleanup = db.clone();
     tokio::spawn(async move {
         let db = cleanup;
@@ -50,6 +52,7 @@ pub fn worker(db: PgPool) {
     });
     for _ in 0..2 {
         let db = db.clone();
+        let issuer = issuer.to_owned();
         tokio::spawn(async move {
             let client = reqwest::Client::builder()
                 .no_proxy()
@@ -59,7 +62,7 @@ pub fn worker(db: PgPool) {
                 .build()
                 .expect("webhook TLS");
             while !db.is_closed() {
-                match deliver(&db, &client).await {
+                match deliver(&db, &client, &issuer).await {
                     Ok(true) => continue,
                     Ok(false) => {}
                     Err(_) => tracing::warn!("bot delivery unavailable"),
@@ -132,6 +135,7 @@ pub async fn configure(db: &mut PgConnection, bot: i64, v: &Value, delete: bool)
             .execute(&mut *db)
             .await?;
     }
+    wake(db, bot).await?;
     apps::audit(
         db,
         bot,
@@ -159,7 +163,10 @@ pub async fn poll(app: &Shared, digest: &[u8], v: &Value) -> Result<Value> {
     let end = tokio::time::Instant::now() + Duration::from_secs(timeout.min(50) as u64);
     loop {
         let mut tx = app.db.begin().await?;
-        let (bot, hook) = http::identity(&mut tx, digest).await?;
+        let (bot, hook) = http::identity(&mut tx, digest, app.idp.issuer()).await?;
+        // Subscribe before reading the durable queue. Keep no DB connection
+        // while waiting and recheck periodically after listener reconnects.
+        let mut rx = app.hints.bucket(bot).subscribe();
         if !hook.is_empty() {
             return Err(Error::Rpc(
                 409,
@@ -167,6 +174,17 @@ pub async fn poll(app: &Shared, digest: &[u8], v: &Value) -> Result<Value> {
             ));
         }
         if first {
+            let current: String = sqlx::query_scalar(
+                "SELECT webhook FROM bots WHERE id=$1 AND digest=$2 AND active FOR UPDATE",
+            )
+            .bind(bot)
+            .bind(digest)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Error::Rpc(401, "Unauthorized"))?;
+            if !current.is_empty() {
+                return Err(Error::Rpc(409, "Conflict: webhook active"));
+            }
             filters(&mut tx, bot, v).await?;
             first = false;
         }
@@ -188,6 +206,14 @@ pub async fn poll(app: &Shared, digest: &[u8], v: &Value) -> Result<Value> {
         if !items.is_empty() || tokio::time::Instant::now() >= end {
             return Ok(Value::Array(items));
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        let deadline = end.min(tokio::time::Instant::now() + Duration::from_secs(5));
+        let _ = tokio::time::timeout_at(deadline, async {
+            while let Ok(id) = rx.recv().await {
+                if id == bot {
+                    break;
+                }
+            }
+        })
+        .await;
     }
 }

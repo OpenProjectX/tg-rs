@@ -202,7 +202,7 @@ async fn main() -> Result<()> {
     };
     let ntfy = ntfy::Broker::load()?;
     if role != platform::Role::Api {
-        bots::worker(db.clone());
+        bots::worker(db.clone(), idp.issuer());
         push::start(db.clone(), ntfy.clone())?;
     }
     let (shutdown, _) = tokio::sync::watch::channel(false);
@@ -318,7 +318,13 @@ async fn main() -> Result<()> {
                     Duration::from_secs(60),
                 )),
         )
-        .route("/file/{token}/{id}", get(bots::download))
+        .route(
+            "/file/{token}/{id}",
+            get(bots::download).layer(TimeoutLayer::with_status_code(
+                StatusCode::REQUEST_TIMEOUT,
+                Duration::from_secs(50),
+            )),
+        )
         .layer(axum::middleware::map_response(
             |mut r: Response| async move {
                 r.headers_mut().insert(

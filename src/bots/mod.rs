@@ -57,6 +57,19 @@ async fn enqueue(db: &mut PgConnection, bot: i64, mut payload: Value) -> Result<
 }
 
 async fn message(db: &mut PgConnection, bot: i64, chat: i64, mid: i32) -> Result<Value> {
+    let mut msg = message_fields(db, bot, chat, mid).await?;
+    // Telegram includes the direct parent only. Resolve through this bot's visible inbox.
+    let parent:Option<i32>=sqlx::query_scalar("SELECT parent.pts FROM live_inbox item JOIN messages m USING(sender,random_id)
+       JOIN live_inbox parent ON parent.sender=m.reply_sender AND parent.random_id=m.reply_random
+       WHERE item.owner_id=$1 AND item.peer=$2 AND item.pts=$3 AND parent.owner_id=$1 AND parent.peer=$2")
+      .bind(bot).bind(chat).bind(mid).fetch_optional(&mut *db).await?;
+    if let Some(id) = parent {
+        msg["reply_to_message"] = message_fields(db, bot, chat, id).await?;
+    }
+    Ok(msg)
+}
+
+async fn message_fields(db: &mut PgConnection, bot: i64, chat: i64, mid: i32) -> Result<Value> {
     let (sender,date,body,edited,keyboard,file):(i64,i32,String,Option<i32>,Option<Value>,Option<String>)=sqlx::query_as(
         "SELECT m.sender,m.sent_at,m.body,m.edited,m.keyboard,m.file_id FROM live_inbox i JOIN messages m USING(sender,random_id) WHERE i.owner_id=$1 AND i.peer=$2 AND i.pts=$3")
         .bind(bot).bind(chat).bind(mid).fetch_optional(&mut *db).await?.ok_or(Error::Bad)?;
@@ -137,6 +150,8 @@ pub async fn callback(db: &mut PgConnection, me: i64, bot: i64, id: i32, data: &
       SELECT FROM jsonb_array_elements(m.keyboard->'inline_keyboard') r,
       jsonb_array_elements(r) btn WHERE btn->>'callback_data'=$4) FOR SHARE OF m")
       .bind(me).bind(bot).bind(id).bind(data).fetch_optional(&mut *db).await?.ok_or(Error::Denied)?;
+    // A button tap generates no inbox row to wake a long poll.
+    wake(db, bot).await?;
     let key = hex::encode(rand::random::<[u8; 16]>());
     sqlx::query("INSERT INTO bot_callbacks(id,bot,account) VALUES($1,$2,$3)")
         .bind(&key)
@@ -184,4 +199,12 @@ pub fn keyboard(v: &Value) -> Result<Option<Value>> {
         }
     }
     Ok(Some(v.clone()))
+}
+
+async fn wake(db: &mut PgConnection, bot: i64) -> Result<()> {
+    sqlx::query("SELECT pg_notify('tg_inbox',$1)")
+        .bind(bot.to_string())
+        .execute(db)
+        .await?;
+    Ok(())
 }

@@ -8,10 +8,10 @@ use axum::{
 };
 use object_store::ObjectStoreExt;
 
-pub async fn identity(db: &mut PgConnection, digest: &[u8]) -> Result<(i64, String)> {
+pub async fn identity(db: &mut PgConnection, digest: &[u8], issuer: &str) -> Result<(i64, String)> {
     sqlx::query_as("SELECT b.id,b.webhook FROM bots b JOIN accounts s ON s.id=b.id JOIN accounts a ON a.id=b.owner_id
-        WHERE b.digest=$1 AND b.active AND s.enabled AND a.enabled AND a.directory_active")
-        .bind(digest).fetch_optional(db).await?.ok_or(Error::Rpc(401,"Unauthorized"))
+        WHERE b.digest=$1 AND s.issuer=$2 AND a.issuer=$2 AND b.active AND s.enabled AND a.enabled AND a.directory_active")
+        .bind(digest).bind(issuer).fetch_optional(db).await?.ok_or(Error::Rpc(401,"Unauthorized"))
 }
 fn hash(path: &str) -> Result<Vec<u8>> {
     let token = path
@@ -144,7 +144,7 @@ async fn run(app: Shared, path: &str, method: &str, req: Request) -> Result<Valu
     let digest = hash(path)?;
     let _permit = app.slots.try_acquire().map_err(|_| Error::Limit)?;
     let mut conn = app.db.acquire().await?;
-    identity(&mut conn, &digest).await?;
+    identity(&mut conn, &digest, app.idp.issuer()).await?;
     drop(conn);
     let _transfer = if matches!(method, "sendphoto" | "senddocument")
         || req
@@ -157,13 +157,16 @@ async fn run(app: Shared, path: &str, method: &str, req: Request) -> Result<Valu
         None
     };
     let (v, file) = parse(req).await?;
+    if file.is_some() && !matches!(method, "sendphoto" | "senddocument") {
+        return Err(Error::Bad);
+    }
     if method == "getupdates" {
         drop(_permit);
         return delivery::poll(&app, &digest, &v).await;
     }
     let mut tx = app.db.begin().await?;
     let db = &mut *tx;
-    let (bot, url) = identity(db, &digest).await?;
+    let (bot, url) = identity(db, &digest, app.idp.issuer()).await?;
     let result = match method {
         "getme" => {
             let mut u = user(db, bot).await?;
@@ -213,6 +216,13 @@ async fn run(app: Shared, path: &str, method: &str, req: Request) -> Result<Valu
         }
         _ => return Err(Error::Rpc(404, "Not Found")),
     };
+    // If rotation or revocation won the race, roll back the operation.
+    sqlx::query("SELECT FROM bots WHERE id=$1 AND digest=$2 AND active FOR SHARE")
+        .bind(bot)
+        .bind(&digest)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::Rpc(401, "Unauthorized"))?;
     tx.commit().await?;
     Ok(result)
 }
@@ -231,7 +241,7 @@ pub async fn download(
     async fn get(app: &Shared, path: &str, id: &str) -> Result<Bytes> {
         let _permit = app.transfers.try_acquire().map_err(|_| Error::Limit)?;
         let mut db = app.db.acquire().await?;
-        let (bot, _) = identity(&mut db, &hash(path)?).await?;
+        let (bot, _) = identity(&mut db, &hash(path)?, app.idp.issuer()).await?;
         file_info(&mut db, bot, id).await?;
         let keys: Vec<String> =
             sqlx::query_scalar("SELECT coalesce(parts,ARRAY[id]) FROM files WHERE id=$1")

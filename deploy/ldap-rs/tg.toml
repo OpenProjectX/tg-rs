@@ -2,7 +2,7 @@
 [[acl]]
 target = "ou=tg,dc=example,dc=org"
 subject = "group:cn=tg-readers,dc=example,dc=org"
-attributes = ["objectclass","uid","cn","mail","entryuuid","ou","title","employeetype"]
+attributes = ["objectclass","uid","cn","mail","entryuuid","ou","title","employeetype","memberof"]
 permissions = ["read","search"]
 
 [[acl]]

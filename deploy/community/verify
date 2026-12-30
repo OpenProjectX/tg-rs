@@ -13,6 +13,7 @@ assert d["capabilities"]["contacts"]==community
 assert d["capabilities"]["directory"]!=community
 assert d["email_code"]==community
 assert d["capabilities"]["ntfy"]
+assert d["capabilities"]["bots"]
 ' "$origin"
   blocked=(/ready /metrics /v1/session /)
   if [[ $origin == community ]];then blocked+=(/v1/session/ldap);else blocked+=(/v1/session/community /v1/session/code /v1/session/verify);fi
@@ -20,5 +21,6 @@ assert d["capabilities"]["ntfy"]
     [[ $("${req[@]}" -o /dev/null -w '%{http_code}' "$url$path") == 404 ]]
   done
   [[ $("${req[@]}" -o /dev/null -w '%{http_code}' "$url/v1/dialogs") == 401 ]]
+  [[ $("${req[@]}" -o /dev/null -w '%{http_code}' "$url/bot123456:InvalidToken/getMe") == 401 ]]
   echo "$origin discovery, protected routes and login boundaries passed"
 done

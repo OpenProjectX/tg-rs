@@ -119,5 +119,6 @@ jobs:
           done
           test "$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' "$origin/v1/dialogs")" = 401
           curl --retry 2 -fsS --max-time 15 "$origin/.well-known/openprojectx" |
-            jq -e '.schema_version == 1 and .profile == "enterprise" and .auth == "ldap" and .capabilities.directory'
+            jq -e '.schema_version == 1 and .profile == "enterprise" and .auth == "ldap" and .capabilities.directory and .capabilities.bots'
           test "$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' "$origin/v1/session/community")" = 404
+          test "$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' "$origin/bot123456:InvalidToken/getMe")" = 401

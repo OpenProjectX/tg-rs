@@ -32,7 +32,7 @@ impl Hints {
         });
         Ok(hints)
     }
-    fn bucket(&self, id: i64) -> &Sender<i64> {
+    pub(crate) fn bucket(&self, id: i64) -> &Sender<i64> {
         &self.0[id as usize % self.0.len()]
     }
     pub async fn wait(&self, pool: &PgPool, owner: i64, pts: i32) -> Result<(), sqlx::Error> {
