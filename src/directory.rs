@@ -266,10 +266,12 @@ async fn reconcile(app: &Shared, reader: Option<&(String, String)>) -> anyhow::R
                 "ou",
                 "title",
                 "employeeType",
+                "memberOf",
             ],
         )
         .await?;
     sqlx::query("CREATE TEMP TABLE roster(subject text PRIMARY KEY,handle text,name text,email text,dept text,title text,active boolean) ON COMMIT DROP").execute(&mut *tx).await?;
+    sqlx::query("CREATE TEMP TABLE roster_groups(subject text, dn text,PRIMARY KEY(subject,dn)) ON COMMIT DROP").execute(&mut *tx).await?;
     let mut count = 0;
     while let Some(row) = rows.next().await? {
         let attrs = SearchEntry::construct(row)
@@ -313,6 +315,14 @@ async fn reconcile(app: &Shared, reader: Option<&(String, String)>) -> anyhow::R
             .bind(active)
             .execute(&mut *tx)
             .await?;
+        for dn in attrs.get("memberof").into_iter().flatten() {
+            anyhow::ensure!(!dn.is_empty() && dn.len() <= 1024);
+            sqlx::query("INSERT INTO roster_groups VALUES ($1,$2) ON CONFLICT DO NOTHING")
+                .bind(fields[0])
+                .bind(dn)
+                .execute(&mut *tx)
+                .await?;
+        }
         count += 1;
     }
     rows.finish().await.success()?;
@@ -329,8 +339,10 @@ async fn reconcile(app: &Shared, reader: Option<&(String, String)>) -> anyhow::R
         IS DISTINCT FROM (excluded.handle,excluded.display_name,excluded.work_email,excluded.department,excluded.job_title,excluded.directory_active)")
         .bind(&d.issuer).execute(&mut *tx).await?;
     sqlx::query("UPDATE accounts a SET directory_active=false,generation=generation+1
-        WHERE issuer=$1 AND directory_active AND NOT EXISTS(SELECT 1 FROM roster r WHERE r.subject=a.subject)")
+        WHERE issuer=$1 AND id<1000000000000 AND directory_active AND NOT EXISTS(SELECT 1 FROM roster r WHERE r.subject=a.subject)")
         .bind(&d.issuer).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM app_groups g USING accounts a WHERE a.id=g.account AND a.issuer=$1 AND NOT EXISTS(SELECT FROM roster_groups r WHERE r.subject=a.subject AND r.dn=g.group_dn)").bind(&d.issuer).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO app_groups SELECT a.id,r.dn FROM accounts a JOIN roster_groups r ON r.subject=a.subject WHERE a.issuer=$1 ON CONFLICT DO NOTHING").bind(&d.issuer).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(())
 }

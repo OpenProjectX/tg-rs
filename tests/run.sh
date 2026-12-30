@@ -28,3 +28,4 @@ TG_TEST_POSTGRES="$cid" PYTHONPATH=client python3 tests/profiles.py
 if [[ -n "${NTFY_BIN:-}" ]]; then
     PYTHONPATH=client python3 tests/ntfy.py
 fi
+TG_TEST_POSTGRES="$cid" PYTHONPATH=client python3 tests/bots.py

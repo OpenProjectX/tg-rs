@@ -196,7 +196,7 @@ pub async fn issue(
     let mut tx = db.begin().await?;
     let user_id: i64 = sqlx::query_scalar(
         "INSERT INTO accounts(issuer,subject,display_name) VALUES ($1,$2,$3)
-        ON CONFLICT (issuer,subject) DO UPDATE SET display_name=excluded.display_name WHERE accounts.enabled AND accounts.directory_active RETURNING id",
+        ON CONFLICT (issuer,subject) DO UPDATE SET display_name=excluded.display_name WHERE accounts.id<1000000000000 AND accounts.enabled AND accounts.directory_active RETURNING id",
     )
         .bind(issuer).bind(subject).bind(name).fetch_optional(&mut *tx).await?.ok_or(Error::Denied)?;
     if issuer == crate::platform::COMMUNITY {

@@ -42,11 +42,15 @@ impl Output {
         self.vector(users.len());
         for (id, name) in users {
             self.put(t::User::CONSTRUCTOR_ID);
-            self.put(3 | if id == me { 1 << 10 } else { 0 });
+            let bot = id >= crate::bots::FIRST;
+            self.put(3 | ((bot as i32) << 14) | if id == me { 1 << 10 } else { 0 });
             self.put(0i32);
             self.put(id);
             self.put(0i64); // All active employees are discoverable within one deployment.
             self.put(name);
+            if bot {
+                self.put(1i32);
+            }
         }
     }
     fn state(&mut self, pts: i32, unread: i32) {
@@ -74,7 +78,8 @@ impl Output {
         let reactions = row.mine.is_some() || !row.theirs.is_empty();
         self.put(t::Message::CONSTRUCTOR_ID);
         self.put(
-            256 | ((row.sender == me) as i32) << 1
+            256 | ((row.keyboard.is_some() as i32) << 6)
+                | ((row.sender == me) as i32) << 1
                 | (row.reply.is_some() as i32) << 3
                 | (row.edited.is_some() as i32) << 15
                 | (reactions as i32) << 20,
@@ -90,6 +95,33 @@ impl Output {
         }
         self.put(row.sent_at);
         self.put(row.body.clone());
+        if let Some(k) = &row.keyboard {
+            self.put(0xb2b15770u32);
+            self.put(0i32);
+            let rows = k["inline_keyboard"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            self.vector(rows.len());
+            for row in rows {
+                self.put(0x19420af6u32);
+                let buttons = row.as_array().map(Vec::as_slice).unwrap_or_default();
+                self.vector(buttons.len());
+                for b in buttons {
+                    self.put(0x11c1a322u32);
+                    self.put(0i32);
+                    self.put(b["text"].as_str().unwrap_or_default().to_owned());
+                    if let Some(url) = b["url"].as_str() {
+                        self.put(0xeca4f8d4u32);
+                        self.put(url.to_owned());
+                    } else {
+                        self.put(0x2955bc38u32);
+                        self.put(0i32);
+                        self.put(b["callback_data"].as_str().unwrap_or_default().to_owned());
+                    }
+                }
+            }
+        }
         if let Some(date) = row.edited {
             self.put(date);
         }
@@ -284,6 +316,7 @@ struct Message {
     body: String,
     reply: Option<i32>,
     edited: Option<i32>,
+    keyboard: Option<serde_json::Value>,
     mine: Option<String>,
     theirs: Vec<String>,
     change_pts: Option<i32>,
@@ -444,6 +477,23 @@ pub async fn dispatch(
         data
     };
     match word(data, 0)? {
+        0x9342ca07 => {
+            if word(data, 4)? != 1 || peer_size(word(data, 8)?)? != 20 || data.len() < 36 {
+                return Err(Error::Bad);
+            }
+            let bot = peer(
+                tl::enums::InputPeer::from_bytes(&data[8..28]).map_err(|_| Error::Bad)?,
+                me,
+            )?;
+            let (payload, end) = read_text(data, 32)?;
+            if end != data.len() {
+                return Err(Error::Bad);
+            }
+            crate::bots::callback(db, me, bot, word(data, 28)? as i32, &payload).await?;
+            out.put(0x36585ea4u32);
+            out.put(0i32);
+            out.put(0i32);
+        }
         0x70b9dc01 => {
             let (text, end) = read_text(data, 4)?;
             if end != data.len() {
@@ -536,7 +586,7 @@ pub async fn dispatch(
             let _: f::contacts::GetContacts = parse(data)?;
             let entries:Vec<(i64,String,bool)>=sqlx::query_as("SELECT id,display_name,
                   issuer<>'opx:community' OR EXISTS(SELECT 1 FROM personal_contacts WHERE owner_id=accounts.id AND contact=$1) FROM accounts
-                  WHERE issuer=(SELECT issuer FROM accounts WHERE id=$1) AND enabled AND directory_active AND id<>$1
+                  WHERE issuer=(SELECT issuer FROM accounts WHERE id=$1) AND enabled AND directory_active AND id<1000000000000 AND id<>$1
                   AND (issuer<>'opx:community' OR EXISTS(SELECT 1 FROM personal_contacts WHERE owner_id=$1 AND contact=accounts.id)) ORDER BY id LIMIT 1000")
                    .bind(me).fetch_all(db).await?;
             out.put(t::contacts::Contacts::CONSTRUCTOR_ID);
@@ -892,7 +942,7 @@ pub async fn dispatch(
                 return Err(Error::Bad);
             }
             let users: Vec<(i64, String)> = sqlx::query_as(
-                "SELECT id,display_name FROM accounts WHERE enabled AND directory_active
+                "SELECT id,display_name FROM accounts WHERE enabled AND directory_active AND id<1000000000000
                  AND issuer=(SELECT issuer FROM accounts WHERE id=$1)
                  AND (issuer<>'opx:community' OR lower(handle)=lower($2) OR EXISTS(SELECT 1 FROM personal_contacts WHERE owner_id=$1 AND contact=accounts.id))
                  AND id<>$1 AND strpos(lower(display_name||chr(10)||handle||chr(10)||work_email||chr(10)||department),lower($2))>0 ORDER BY lower(handle)=lower($2) DESC,id LIMIT $3",
@@ -1004,8 +1054,11 @@ pub async fn send(
     .bind(me)
     .bind(to)
     .bind(random)
-    .fetch_one(db)
+    .fetch_one(&mut *db)
     .await?;
+    if to >= crate::bots::FIRST {
+        crate::bots::receive(db, to, me, random, false).await?;
+    }
     Ok((pts, date))
 }
 
@@ -1150,6 +1203,9 @@ async fn mutate(db: &mut PgConnection, me: i64, data: &[u8]) -> Result<Vec<u8>> 
                 .bind(me)
                 .execute(&mut *db)
                 .await?;
+        }
+        if edit && to >= crate::bots::FIRST {
+            crate::bots::receive(db, to, me, random, true).await?;
         }
         let pts:i32=sqlx::query_scalar("WITH advanced AS (UPDATE accounts SET pts=pts+1 WHERE id IN ($1,$2) RETURNING id,pts),
         written AS (INSERT INTO message_changes SELECT a.id,a.pts,i.pts FROM advanced a JOIN inbox i ON a.id=i.owner_id WHERE i.sender=$3 AND i.random_id=$4 RETURNING owner_id,pts)

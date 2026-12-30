@@ -79,6 +79,15 @@ with node(TG_PROFILE="community", TG_TCP_BIND="127.0.0.1:0", TG_ROLE="api") as (
     assert not work(a, op="people")["items"]
     for short in (True, False):
         tcp(a, config["protocol"]["enrolled_tcp_port"], short)
+    bot = work(a, op="apps", action="register", value="StatusBot")
+    assert work(b, op="apps", action="install", bot=bot["id"])["installed"]
+    api = url + "/bot" + bot["token"] + "/"
+    assert json.loads(request(api+"getUpdates"))["result"][0]["message"]["text"] == "/start"
+    reply = json.loads(request(api+"sendMessage",json.dumps(dict(chat_id=b.me,text="Hello")).encode(),
+        {"Content-Type":"application/json"}))
+    assert reply["ok"] and b.history(bot["id"]).messages[0].message == "Hello"
+    work(b, op="apps", action="stop", bot=bot["id"])
+    print("PASS community bot registration, start and private reply")
     a.send(b.me, "hello", 141)
     assert b.history(a.me).messages[0].message == "hello"
     try:

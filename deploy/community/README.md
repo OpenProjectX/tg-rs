@@ -1,6 +1,6 @@
 # Community deployment
 
-The public comparison service at https://community.openprojectx.org runs the same CI-tested Rust binary as enterprise, with an independent release symlink. Only the community profile is accepted by the comparison app. The existing universal APK can also use this origin. No enterprise database, notification token, signing-in credentials or object storage settings are inherited.
+The public community service at https://community.openprojectx.org runs the same CI-tested Rust binary as enterprise, with an independent release symlink. Use the universal APK for both origins. No enterprise database, notification token, signing-in credentials or object storage settings are inherited.
 
 ## Host provisioning
 

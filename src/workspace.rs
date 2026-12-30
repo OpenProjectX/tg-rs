@@ -16,8 +16,24 @@ use sqlx::PgConnection;
 use std::env;
 type Result<T> = std::result::Result<T, Error>;
 
+pub async fn reserve_media(db: &mut PgConnection, owner: i64, size: i32) -> Result<()> {
+    if env::var_os("TG_MEDIA_DIR").is_none() || env::var_os("TG_BUCKET").is_some() {
+        return Ok(());
+    }
+    for (id, limit) in [(0, 16_i64 << 30), (owner, 512_i64 << 20)] {
+        sqlx::query("INSERT INTO media_usage VALUES($1,$2) ON CONFLICT(owner_id) DO UPDATE SET used=media_usage.used+excluded.used WHERE media_usage.used+excluded.used<=$3 RETURNING owner_id")
+        .bind(id).bind(i64::from(size)).bind(limit).fetch_optional(&mut *db).await?.ok_or(Error::Limit)?;
+    }
+    Ok(())
+}
+
 pub fn storage() -> anyhow::Result<Option<Box<dyn ObjectStore>>> {
     let Ok(bucket) = env::var("TG_BUCKET") else {
+        if let Ok(dir) = env::var("TG_MEDIA_DIR") {
+            return Ok(Some(Box::new(
+                object_store::local::LocalFileSystem::new_with_prefix(dir)?,
+            )));
+        }
         return Ok(None);
     };
     let endpoint = env::var("TG_S3_ENDPOINT")?;
@@ -155,7 +171,7 @@ async fn do_create(tx: &mut PgConnection, me: i64, mut r: Create) -> Result<Json
     }
 
     let found: Vec<i64> = sqlx::query_scalar(
-        "SELECT id FROM accounts WHERE id=ANY($1) AND enabled AND directory_active
+        "SELECT id FROM accounts WHERE id=ANY($1) AND id<1000000000000 AND enabled AND directory_active
         AND issuer=(SELECT issuer FROM accounts WHERE id=$2) ORDER BY id FOR SHARE",
     )
     .bind(&r.members)
@@ -611,6 +627,8 @@ pub async fn upload(
         return Ok(Json(json!({"file_id":id})));
     }
     let size = data.len() as i32;
+    let mut tx = app.db.begin().await?;
+    reserve_media(&mut tx, me, size).await?;
     store
         .put(&id.as_str().into(), data.into())
         .await
@@ -620,8 +638,9 @@ pub async fn upload(
         .bind(me)
         .bind(file.name)
         .bind(size)
-        .execute(&app.db)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(Json(json!({"file_id":id})))
 }
 pub async fn download(
@@ -676,6 +695,7 @@ pub async fn logout(State(app): State<Shared>, h: HeaderMap) -> Result<Json<Valu
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Work {
+    Apps(crate::bots::apps::Request),
     Team(team::Request),
     Contact {
         user: i64,
@@ -763,6 +783,7 @@ pub async fn work(db: &mut PgConnection, me: i64, kid: i64, text: &str) -> Resul
         return Err(Error::Rpc(403, "FEATURE_DISABLED"));
     }
     let value = match query {
+        Work::Apps(r) => crate::bots::apps::execute(db, me, r, community).await?,
         Work::Team(r) => team::execute(db, me, r, community).await?,
         Work::Contact { user, remove } => {
             if !community || user == me {
@@ -900,7 +921,7 @@ pub async fn work(db: &mut PgConnection, me: i64, kid: i64, text: &str) -> Resul
             json!({"ok":true})
         }
         Work::Capabilities => {
-            json!({"ntfy":env::var_os("TG_NTFY_URL").is_some(),"firebase":env::var_os("TG_FCM_CREDENTIALS").is_some() && env::var_os("TG_ANDROID_APP_ID").is_some(),"people":true,"groups":true,"search":true,"create_groups":can_create(db,me).await?,
+            json!({"ntfy":env::var_os("TG_NTFY_URL").is_some(),"firebase":env::var_os("TG_FCM_CREDENTIALS").is_some() && env::var_os("TG_ANDROID_APP_ID").is_some(),"bots":true,"people":true,"groups":true,"search":true,"create_groups":can_create(db,me).await?,
             "calls":false,"stories":false,"personal_contacts":community,"workspaces":!community,"threads":!community,"directory":!community,"diagnostics":true})
         }
         Work::People {
@@ -922,7 +943,7 @@ pub async fn work(db: &mut PgConnection, me: i64, kid: i64, text: &str) -> Resul
             }
             let mut list:Vec<Person>=sqlx::query_as("SELECT id,display_name name,handle,work_email email,department,job_title title
               FROM accounts WHERE issuer=(SELECT issuer FROM accounts WHERE id=$1) AND enabled AND directory_active
-              AND id<>$1 AND id>$2 AND strpos(lower(display_name||chr(10)||handle||chr(10)||work_email||chr(10)||department),lower($3))>0
+              AND id<1000000000000 AND id<>$1 AND id>$2 AND strpos(lower(display_name||chr(10)||handle||chr(10)||work_email||chr(10)||department),lower($3))>0
               AND (NOT $5 OR ($3<>'' AND lower(handle)=lower($3)) OR EXISTS(SELECT 1 FROM personal_contacts c WHERE c.owner_id=$1 AND c.contact=accounts.id))
               AND ($4='' OR department=$4 OR starts_with(department,$4||'/')) ORDER BY id LIMIT 51")
               .bind(me).bind(after).bind(q.trim_start_matches('@')).bind(department).bind(community).fetch_all(db).await?;

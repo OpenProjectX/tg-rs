@@ -1,5 +1,7 @@
 # tg-rs
 
+See the [0.4.0 Bot API subset, application policies and upgrade guide](docs/0.4.md).
+
 See the [0.3.0 upgrade and delivery guide](docs/0.3.md) and [universal profiles, server roles and Android discovery](docs/universal.md). The existing enterprise installation remains the default.
 
 Rust server for an internal messaging pilot. The [Android fork](https://github.com/OpenProjectX/Telegram-Android) is shared by both profiles. For enterprise, enter a work server on launch and authenticate with LDAP or OIDC. Telegram's Android chat UI uses [encrypted MTProto 2.0 over HTTPS](docs/workspace.md) with a small enterprise RPC extension. Stock Telegram clients cannot enroll.

@@ -6,6 +6,9 @@ Wants=network-online.target patroni.service community-ntfy.service
 [Service]
 Type=simple
 DynamicUser=yes
+StateDirectory=tg-community-media
+StateDirectoryMode=0700
+Environment=TG_MEDIA_DIR=/var/lib/tg-community-media
 User=tg-community
 EnvironmentFile=/etc/tg-community/ntfy.env
 EnvironmentFile=-/etc/tg-community/delivery.env

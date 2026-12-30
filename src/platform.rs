@@ -37,14 +37,15 @@ pub async fn discovery(State(app): State<Shared>) -> Result<Json<Value>, Error> 
     response["profile"] = json!(if community { "community" } else { "enterprise" });
     response["protocol"] =
         json!({"layers":[229,233,237],"mtproto":"2.0","extension":1,"enrolled_tcp_port":tcp});
-    response["capabilities"] = json!({"directory":!community,"contacts":community,"workspaces":!community,"threads":!community,"ntfy":app.ntfy.is_some()});
+    response["capabilities"] = json!({"bots":true,"directory":!community,"contacts":community,"workspaces":!community,"threads":!community,"ntfy":app.ntfy.is_some()});
     Ok(Json(response))
 }
 
 pub async fn invite(db: &sqlx::PgPool, handle: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
-        !handle.to_ascii_lowercase().starts_with("member_"),
-        "reserved prefix"
+        !handle.to_ascii_lowercase().starts_with("member_")
+            && !handle.to_ascii_lowercase().ends_with("bot"),
+        "reserved member_ prefix or bot suffix"
     );
     let token = hex::encode(rand::random::<[u8; 24]>());
     sqlx::query("INSERT INTO community_keys(handle,digest) VALUES($1,$2)")

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Upgrade an owner-created v14 via the staged plan twice and validate with SQLx.
+# Upgrade an owner-created v15 via the staged plan twice and validate with SQLx.
 set -euo pipefail
 password=$(openssl rand -hex 24)
 cid=$(docker run --rm -d -p 127.0.0.1::5432 -e POSTGRES_PASSWORD="$password" postgres:18-alpine)
@@ -19,7 +19,7 @@ owner=(docker exec -i "$cid" psql -U tg_owner -X -1 -v ON_ERROR_STOP=1 -d tg)
     for path in migrations/*.sql; do
         name=${path##*/}
         v=$((10#${name:0:4}))
-        if ((v>=15)); then break; fi
+        if ((v>=16)); then break; fi
         cat "$path"
         printf "\nINSERT INTO _sqlx_migrations(version,success,checksum) VALUES(%d,true,decode('%s','hex'));\n" "$v" "$(sha384sum "$path"|cut -d' ' -f1)"
     done

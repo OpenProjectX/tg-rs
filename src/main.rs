@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 mod auth;
+mod bots;
 mod directory;
 mod metrics;
 mod negotiation;
@@ -121,7 +122,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     sqlx::query(
-        "SELECT (SELECT count(*) FROM thread_state WHERE false),d.key_id,a.send_window,a.directory_active,t.pts,p.due,p.provider,p.last_wake,f.parts FROM devices d LEFT JOIN push_devices p ON p.device=d.key_id LEFT JOIN files f ON false JOIN accounts a ON a.id=d.owner_id LEFT JOIN timeline t ON t.owner_id=a.id LIMIT 0",
+        "SELECT (SELECT count(*) FROM bots WHERE false),(SELECT count(*) FROM thread_state WHERE false),d.key_id,a.send_window,a.directory_active,t.pts,p.due,p.provider,p.last_wake,f.parts FROM devices d LEFT JOIN push_devices p ON p.device=d.key_id LEFT JOIN files f ON false JOIN accounts a ON a.id=d.owner_id LEFT JOIN timeline t ON t.owner_id=a.id LIMIT 0",
     )
     .execute(&db)
     .await
@@ -150,6 +151,9 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let (community, role) = platform::config()?;
+    if args.first().is_some_and(|cmd| cmd == "app-policy") {
+        return bots::operator::apply(&db, &args[1..]).await;
+    }
     if platform::administer(&db, &args).await? {
         return Ok(());
     }
@@ -198,6 +202,7 @@ async fn main() -> Result<()> {
     };
     let ntfy = ntfy::Broker::load()?;
     if role != platform::Role::Api {
+        bots::worker(db.clone());
         push::start(db.clone(), ntfy.clone())?;
     }
     let (shutdown, _) = tokio::sync::watch::channel(false);
@@ -303,6 +308,17 @@ async fn main() -> Result<()> {
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(12),
         ))
+        .route(
+            "/{token}/{method}",
+            get(bots::api)
+                .post(bots::api)
+                .layer::<_, std::convert::Infallible>(DefaultBodyLimit::max(9 * 1024 * 1024))
+                .layer(TimeoutLayer::with_status_code(
+                    StatusCode::REQUEST_TIMEOUT,
+                    Duration::from_secs(60),
+                )),
+        )
+        .route("/file/{token}/{id}", get(bots::download))
         .layer(axum::middleware::map_response(
             |mut r: Response| async move {
                 r.headers_mut().insert(

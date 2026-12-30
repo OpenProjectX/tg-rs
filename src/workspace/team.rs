@@ -70,7 +70,7 @@ pub(super) async fn execute(
         "members" | "invite" => {
             let rows:Vec<(i64,String,String,String)>=sqlx::query_as("SELECT a.id,a.display_name,a.handle,CASE WHEN a.id=$3 THEN 'owner' WHEN m.manager THEN 'manager' ELSE 'member' END
  FROM accounts a LEFT JOIN members m ON m.member=a.id AND m.room=$1
- WHERE a.enabled AND a.directory_active AND a.issuer=(SELECT issuer FROM accounts WHERE id=$2)
+ WHERE a.id<1000000000000 AND a.enabled AND a.directory_active AND a.issuer=(SELECT issuer FROM accounts WHERE id=$2)
  AND CASE WHEN $4 THEN m.member IS NULL AND (NOT $5 OR EXISTS(SELECT FROM personal_contacts WHERE owner_id=$2 AND contact=a.id))
  AND ($6::bigint IS NULL OR $7 OR EXISTS(SELECT FROM members WHERE room=$6 AND member=a.id))
  ELSE m.member IS NOT NULL END AND (strpos(lower(a.handle),lower($8))=1 OR strpos(lower(a.display_name),lower($8))=1)
@@ -110,7 +110,7 @@ pub(super) async fn execute(
         }
         "join" | "add" => {
             let target = if action == "join" { me } else { r.user };
-            let n=sqlx::query("INSERT INTO members(room,member) SELECT $1,id FROM accounts WHERE id=$2 AND enabled AND directory_active AND issuer=(SELECT issuer FROM accounts WHERE id=$3)
+            let n=sqlx::query("INSERT INTO members(room,member) SELECT $1,id FROM accounts WHERE id=$2 AND id<1000000000000 AND enabled AND directory_active AND issuer=(SELECT issuer FROM accounts WHERE id=$3)
  AND ($4::bigint IS NULL OR $5 OR EXISTS(SELECT FROM members WHERE room=$4 AND member=$2))
  AND (NOT $6 OR EXISTS(SELECT FROM personal_contacts WHERE owner_id=$3 AND contact=$2))
  AND (SELECT count(*) FROM members WHERE room=$1)<500 ON CONFLICT DO NOTHING")

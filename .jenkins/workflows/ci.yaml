@@ -21,7 +21,7 @@ stages:
     defaultType: snapshot
     snapshot:
       branches: ["**"]
-      version: "0.3.0-${BRANCH_SLUG}.${BUILD_NUMBER}.${SHORT_SHA}"
+      version: "0.4.0-${BRANCH_SLUG}.${BUILD_NUMBER}.${SHORT_SHA}"
       imageTag: "${RELEASE_VERSION}"
     formal:
       branches: ["master"]
